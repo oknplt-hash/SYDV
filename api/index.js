@@ -226,6 +226,47 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
     res.json(req.user);
 });
 
+// Kullanıcının kendi şifresini değiştirmesi.
+const MIN_PASSWORD_LENGTH = 8;
+app.post('/api/auth/change-password', authenticateToken, async (req, res) => {
+    const currentPassword = typeof req.body?.current_password === 'string' ? req.body.current_password : '';
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password : '';
+
+    if (!currentPassword || !newPassword) {
+        return res.status(400).json({ error: 'Mevcut şifre ve yeni şifre zorunludur' });
+    }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ error: `Yeni şifre en az ${MIN_PASSWORD_LENGTH} karakter olmalıdır` });
+    }
+    if (newPassword.length > 72) {
+        // bcrypt 72 bayttan sonrasını yok sayar.
+        return res.status(400).json({ error: 'Yeni şifre en fazla 72 karakter olabilir' });
+    }
+    if (newPassword === currentPassword) {
+        return res.status(400).json({ error: 'Yeni şifre mevcut şifreyle aynı olamaz' });
+    }
+
+    try {
+        const result = await pool.query('SELECT id, password FROM users WHERE id = $1', [req.user.id]);
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
+        }
+
+        const valid = await bcrypt.compare(currentPassword, result.rows[0].password);
+        if (!valid) {
+            // 401 değil 400: istemci oturumu kapatmasın.
+            return res.status(400).json({ error: 'Mevcut şifre hatalı' });
+        }
+
+        const hashed = await bcrypt.hash(newPassword, 10);
+        await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashed, req.user.id]);
+        res.json({ success: true, message: 'Şifreniz başarıyla değiştirildi.' });
+    } catch (error) {
+        console.error('Change password error:', error);
+        res.status(500).json({ error: 'Şifre değiştirilemedi' });
+    }
+});
+
 // --- Public Media & Report Routes (Must be before authentication protection) ---
 
 app.get('/api/person/:id/profile_photo', async (req, res) => {

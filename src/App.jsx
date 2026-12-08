@@ -7,6 +7,7 @@ import { PersonForm } from './pages/PersonForm'
 import { Agendas } from './pages/Agendas'
 import { AgendaForm } from './pages/AgendaForm'
 import { Presentation } from './pages/Presentation'
+import { Account } from './pages/Account'
 import { AuthProvider } from './contexts/AuthContext'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import Login from './pages/Login'
@@ -34,6 +35,8 @@ function App() {
             <Route path="agenda/new" element={<AgendaForm />} />
             <Route path="agenda/:id/edit" element={<AgendaForm />} />
             <Route path="agenda/:id/presentation" element={<Presentation />} />
+
+            <Route path="account" element={<Account />} />
           </Route>
         </Routes>
       </BrowserRouter>
