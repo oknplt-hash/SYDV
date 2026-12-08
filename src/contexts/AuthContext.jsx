@@ -41,7 +41,7 @@ export const AuthProvider = ({ children }) => {
             } else {
                 const payload = decodeToken(localStorage.getItem('token'));
                 if (payload && (!payload.exp || payload.exp * 1000 > Date.now())) {
-                    setUser({ id: payload.id, username: payload.username, full_name: payload.full_name });
+                    setUser({ id: payload.id, username: payload.username, full_name: payload.full_name, role: payload.role || 'user' });
                 } else {
                     localStorage.removeItem('token');
                     setUser(null);
