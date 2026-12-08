@@ -60,6 +60,7 @@ function render(state) {
         : (state.sydvError || 'SYDV hesabınızla bir kez giriş yapın.');
     $('loginForm').hidden = loggedIn;
     $('connectedBox').hidden = !loggedIn;
+    $('permissionBox').hidden = !loggedIn || state.hostPermission !== false;
     if (!$('sydvUrl').value && state.sydvUrl) $('sydvUrl').value = state.sydvUrl;
     if (!$('username').value && state.username) $('username').value = state.username;
 
@@ -120,6 +121,8 @@ $('copyDiag').addEventListener('click', () => {
     ta.remove();
     showMessage('Rapor panoya kopyalandı.', true);
 });
+
+$('grantPermission').addEventListener('click', () => send({ type: 'grantPermission' }));
 
 $('openButunlesik').addEventListener('click', () => send({ type: 'openButunlesik' }));
 

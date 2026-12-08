@@ -19,6 +19,7 @@ const state = {
     butunlesikError: '',
     butunlesikDetail: '',
     lastTransport: '',
+    hostPermission: true,    // SYDV adresine erişim izni (yoksa CORS'a takılabilir)
     lastJob: null,           // { fileNo, ok, message, at }
     loopRunning: false,
     loopGeneration: 0
@@ -106,6 +107,7 @@ function publicState() {
         butunlesikError: state.butunlesikError,
         butunlesikDetail: state.butunlesikDetail,
         lastTransport: state.lastTransport,
+        hostPermission: state.hostPermission,
         lastJob: state.lastJob
     };
 }
@@ -309,17 +311,51 @@ async function runFetch(fileNo) {
     }
 }
 
+// ----------------------------------------------------- SYDV erişim izni
+//
+// Eklentiye SYDV adresi için izin verilirse istekler CORS denetimine
+// takılmaz (ön kontrol isteği gönderilmez). İzin, açılır pencere izin
+// penceresinde kapanabildiği için ayrı bir sekmede istenir.
+
+function originOf(url) {
+    try { return new URL(url).origin; } catch { return ''; }
+}
+
+async function refreshHostPermission() {
+    const origin = state.config ? originOf(state.config.sydvUrl) : '';
+    if (!origin) { state.hostPermission = true; return true; }
+    state.hostPermission = await new Promise(resolve =>
+        chrome.permissions.contains({ origins: [origin + '/*'] }, ok => resolve(!!ok)));
+    return state.hostPermission;
+}
+
+function openGrantPage() {
+    const origin = state.config ? originOf(state.config.sydvUrl) : '';
+    if (!origin) return;
+    chrome.tabs.create({ url: chrome.runtime.getURL('grant.html') + '?origin=' + encodeURIComponent(origin) });
+}
+
+if (chrome.permissions.onAdded) chrome.permissions.onAdded.addListener(() => refreshHostPermission());
+if (chrome.permissions.onRemoved) chrome.permissions.onRemoved.addListener(() => refreshHostPermission());
+
 // --------------------------------------------------------------- SYDV yoklama
 
 async function sydvRequest(path, body) {
-    const res = await fetch(state.config.sydvUrl + '/api' + path, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + state.config.agentToken
-        },
-        body: JSON.stringify(body)
-    });
+    let res;
+    try {
+        res = await fetch(state.config.sydvUrl + '/api' + path, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + state.config.agentToken
+            },
+            body: JSON.stringify(body)
+        });
+    } catch (e) {
+        throw new Error(state.hostPermission
+            ? 'SYDV sunucusuna ulaşılamadı (' + e.message + ').'
+            : 'SYDV sunucusuna ulaşılamadı. Eklentiye SYDV erişim izni verin.');
+    }
     let data = null;
     try { data = await res.json(); } catch { /* boş yanıt */ }
     if (res.status === 401) {
@@ -348,6 +384,7 @@ async function pollLoop(generation) {
     let backoff = 2000;
     let lastSessionCheck = 0;
     let firstPoll = true;
+    let failures = 0;
     try {
         while (generation === state.loopGeneration && state.config && state.config.agentToken) {
             // Bütünleşik oturumunu birkaç dakikada bir doğrula (rozet ve SYDV'deki durum için).
@@ -369,6 +406,7 @@ async function pollLoop(generation) {
                 state.sydvError = '';
                 updateBadge();
                 backoff = 2000;
+                failures = 0;
                 if (data && data.job) await handleJob(data.job);
             } catch (e) {
                 if (generation !== state.loopGeneration) break; // çıkış yapıldı
@@ -377,6 +415,14 @@ async function pollLoop(generation) {
                     state.sydvError = e.message;
                     updateBadge();
                     break; // kullanıcı yeniden giriş yapana kadar dur
+                }
+                // Tek seferlik kesintiler (ağ, sunucu zaman aşımı) durumu bozmasın:
+                // hemen bir kez daha dene, üst üste hata olursa göster ve bekle.
+                failures++;
+                console.warn('SYDV yoklaması başarısız (' + failures + '):', e.message);
+                if (failures === 1 && state.sydv === 'connected') {
+                    await sleep(1000);
+                    continue;
                 }
                 state.sydv = 'error';
                 state.sydvError = e.message;
@@ -447,6 +493,7 @@ async function login({ sydvUrl, username, password }) {
     updateBadge();
     startLoop();
     checkButunlesik();
+    if (!(await refreshHostPermission())) openGrantPage();
 }
 
 async function logout() {
@@ -472,6 +519,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'checkButunlesik': reply(checkButunlesik()); return true;
         case 'testFetch': reply(runFetch(msg.fileNo)); return true;
         case 'diagnose': reply(diagnose()); return true;
+        case 'grantPermission': openGrantPage(); sendResponse({ ok: true, state: publicState() }); return false;
         case 'openButunlesik': chrome.tabs.create({ url: BASE_URL + '/' }); sendResponse({ ok: true }); return false;
         default: return false;
     }
@@ -488,6 +536,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (cfg.sydvUrl && cfg.agentToken) {
         state.config = cfg;
         state.sydv = 'connecting';
+        await refreshHostPermission();
         startLoop();
     }
     updateBadge();

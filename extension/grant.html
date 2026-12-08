@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8">
+    <title>SYDV erişim izni</title>
+    <link rel="stylesheet" href="popup.css">
+    <style>
+        body { width: auto; max-width: 520px; margin: 40px auto; font-size: 14px; }
+        h1 { font-size: 18px; }
+        code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <section>
+        <h1>SYDV sunucusuna erişim izni</h1>
+        <p>Eklentinin <code id="origin"></code> adresine kesintisiz bağlanabilmesi için bu adrese erişim izni gerekiyor.
+           İzin verilmezse bağlantı çalışır ama ara ara "CORS" hatası görülebilir.</p>
+        <p class="muted">Eklenti bu adrese yalnızca SYDV'den gelen sorgu isteklerini almak ve sonuçları göndermek için bağlanır.</p>
+        <button id="grant" type="button">İzin ver</button>
+        <p id="message" class="message" hidden></p>
+    </section>
+    <script src="grant.js"></script>
+</body>
+</html>
