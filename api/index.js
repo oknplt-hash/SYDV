@@ -11,12 +11,6 @@ import { DateTime } from 'luxon';
 import { Readable } from 'stream';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { spawn } from 'child_process';
-import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 
 
@@ -322,42 +316,243 @@ app.use('/api/agenda', authenticateToken);
 app.use('/api/household_image', authenticateToken);
 app.use('/api/external', authenticateToken);
 
-// --- External API Bridge ---
-app.get('/api/external/fetch/:file_no', async (req, res) => {
-    const { file_no } = req.params;
-    console.log(`[EXTERNAL] Fetching data for File No: ${file_no}`);
-    
-    // Python betiğini çalıştır
-    const scriptPath = path.join(__dirname, '..', 'amf_bot', 'fetch_person.py');
-    const pythonProcess = spawn('python', [scriptPath, file_no]);
+// --- Bütünleşik Sistem Köprüsü (tarayıcı eklentisi üzerinden) ---
+//
+// Bütünleşik sisteme yalnızca personelin, oturumu açık olan tarayıcısından
+// erişilebiliyor. Bu yüzden sorguyu sunucu değil, o tarayıcıdaki SYDV
+// eklentisi yapar:
+//   1. Form "Sistemden Çek" ile bir iş oluşturur   (POST /api/external/jobs)
+//   2. Eklenti işi alır                               (POST /api/agent/poll)
+//   3. Eklenti Bütünleşik'ten veriyi çekip yazar      (POST /api/agent/jobs/:id/result)
+//   4. Form sonucu okur                               (GET  /api/external/jobs/:id)
 
-    let dataString = '';
-    let errorString = '';
+const AGENT_SECRET = SECRET_KEY + ':butunlesik-agent';
+const AGENT_ONLINE_SECONDS = 30;   // bu süre içinde yoklama yapan eklenti "çevrimiçi" sayılır
+const JOB_PENDING_SECONDS = 90;    // alınmayan iş bu süreden sonra zaman aşımına düşer
+const JOB_PROCESSING_SECONDS = 90; // alınıp sonuçlanmayan iş bu süreden sonra zaman aşımına düşer
+const JOB_RETENTION_MINUTES = 30;  // kişisel veri içerdiği için sonuçlar kısa süre saklanır
+const AGENT_POLL_WAIT_MS = 7000;   // uzun yoklama süresi (Vercel süre sınırının altında)
 
-    pythonProcess.stdout.on('data', (data) => {
-        dataString += data.toString();
-    });
+let externalTablesReady = null;
+function ensureExternalTables() {
+    if (!externalTablesReady) {
+        externalTablesReady = pool.query(`
+            CREATE TABLE IF NOT EXISTS external_fetch_jobs (
+                id SERIAL PRIMARY KEY,
+                file_no TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result JSONB,
+                error TEXT,
+                requested_by INTEGER,
+                agent_id TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                claimed_at TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS external_fetch_jobs_status_idx ON external_fetch_jobs (status, id);
+            CREATE TABLE IF NOT EXISTS external_agents (
+                agent_id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                username TEXT,
+                agent_version TEXT,
+                butunlesik_user TEXT,
+                last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `).catch(err => {
+            externalTablesReady = null;
+            throw err;
+        });
+    }
+    return externalTablesReady;
+}
 
-    pythonProcess.stderr.on('data', (data) => {
-        errorString += data.toString();
-    });
-
-    pythonProcess.on('close', (code) => {
-        if (code !== 0) {
-            console.error(`Python Process exited with code ${code}. Error: ${errorString}`);
-            return res.status(500).json({ error: 'Sorgulama sırasında bir hata oluştu.', details: errorString });
+const authenticateAgent = (req, res, next) => {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    if (!token) return res.status(401).json({ error: 'Eklenti anahtarı bulunamadı' });
+    jwt.verify(token, AGENT_SECRET, (err, payload) => {
+        if (err || payload.scope !== 'agent') {
+            return res.status(401).json({ error: 'Eklenti anahtarı geçersiz. Eklentiden tekrar giriş yapın.' });
         }
-        try {
-            const result = JSON.parse(dataString);
-            if (result.error) {
-                return res.status(400).json(result);
-            }
-            res.json(result);
-        } catch (e) {
-            console.error('JSON Parse Error:', dataString);
-            res.status(500).json({ error: 'Veri ayrıştırma hatası.' });
-        }
+        req.agent = payload;
+        next();
     });
+};
+
+const isValidAgentId = (id) => typeof id === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(id);
+
+async function agentOnlineInfo() {
+    const r = await pool.query(
+        `SELECT username, butunlesik_user, last_seen FROM external_agents
+         WHERE last_seen > NOW() - ($1 || ' seconds')::interval
+         ORDER BY last_seen DESC LIMIT 1`,
+        [String(AGENT_ONLINE_SECONDS)]
+    );
+    return r.rows[0] || null;
+}
+
+// Eklentinin uzun ömürlü anahtarı: kullanıcı oturumu ile alınır, yalnızca
+// /api/agent/* uç noktalarında geçerlidir.
+app.post('/api/external/agent-token', async (req, res) => {
+    const token = jwt.sign(
+        { scope: 'agent', id: req.user.id, username: req.user.username },
+        AGENT_SECRET,
+        { expiresIn: '180d' }
+    );
+    res.json({ token, username: req.user.username });
+});
+
+app.get('/api/external/status', async (req, res) => {
+    try {
+        await ensureExternalTables();
+        const agent = await agentOnlineInfo();
+        res.json({
+            agent_online: !!agent,
+            agent_username: agent ? agent.username : null,
+            butunlesik_user: agent ? agent.butunlesik_user : null
+        });
+    } catch (error) {
+        console.error('External status error:', error);
+        res.status(500).json({ error: 'Eklenti durumu okunamadı.' });
+    }
+});
+
+app.post('/api/external/jobs', async (req, res) => {
+    const fileNo = String((req.body && req.body.file_no) || '').trim();
+    if (!/^\d{1,12}$/.test(fileNo)) {
+        return res.status(400).json({ error: 'Dosya No yalnızca rakamlardan oluşmalı (Bütünleşik hane numarası).' });
+    }
+    try {
+        await ensureExternalTables();
+        // Eski işleri ve içerdikleri kişisel verileri temizle.
+        await pool.query(
+            `DELETE FROM external_fetch_jobs WHERE created_at < NOW() - ($1 || ' minutes')::interval`,
+            [String(JOB_RETENTION_MINUTES)]
+        );
+        const agent = await agentOnlineInfo();
+        if (!agent) {
+            return res.status(409).json({
+                error: 'Bütünleşik eklentisi çevrimiçi değil. Eklentinin kurulu olduğu Chrome açık olmalı ' +
+                       've eklentide SYDV hesabıyla giriş yapılmış olmalı.',
+                code: 'AGENT_OFFLINE'
+            });
+        }
+        const r = await pool.query(
+            `INSERT INTO external_fetch_jobs (file_no, requested_by) VALUES ($1, $2) RETURNING id, status`,
+            [fileNo, req.user.id]
+        );
+        res.status(201).json({ id: r.rows[0].id, status: r.rows[0].status });
+    } catch (error) {
+        console.error('Create external job error:', error);
+        res.status(500).json({ error: 'Sorgu isteği oluşturulamadı.' });
+    }
+});
+
+app.get('/api/external/jobs/:id', async (req, res) => {
+    try {
+        await ensureExternalTables();
+        // Zaman aşımına uğrayan işleri sonuçlandır.
+        await pool.query(
+            `UPDATE external_fetch_jobs
+             SET status = 'error', finished_at = NOW(),
+                 error = CASE WHEN status = 'pending'
+                     THEN 'Eklenti isteği almadı. Eklentinin kurulu olduğu Chrome açık mı?'
+                     ELSE 'Eklenti zamanında yanıt vermedi. Lütfen tekrar deneyin.' END
+             WHERE id = $1 AND (
+                 (status = 'pending' AND created_at < NOW() - ($2 || ' seconds')::interval) OR
+                 (status = 'processing' AND claimed_at < NOW() - ($3 || ' seconds')::interval)
+             )`,
+            [req.params.id, String(JOB_PENDING_SECONDS), String(JOB_PROCESSING_SECONDS)]
+        );
+        const r = await pool.query(
+            `SELECT id, file_no, status, result, error FROM external_fetch_jobs WHERE id = $1 AND requested_by = $2`,
+            [req.params.id, req.user.id]
+        );
+        if (r.rows.length === 0) return res.status(404).json({ error: 'Sorgu bulunamadı.' });
+        res.json(r.rows[0]);
+    } catch (error) {
+        console.error('Read external job error:', error);
+        res.status(500).json({ error: 'Sorgu durumu okunamadı.' });
+    }
+});
+
+// --- Eklenti (agent) uç noktaları ---
+app.use('/api/agent', authenticateAgent);
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function claimNextJob(agentId) {
+    const r = await pool.query(
+        `UPDATE external_fetch_jobs SET status = 'processing', agent_id = $1, claimed_at = NOW()
+         WHERE id = (
+             SELECT id FROM external_fetch_jobs
+             WHERE status = 'pending' AND created_at > NOW() - ($2 || ' seconds')::interval
+             ORDER BY id LIMIT 1
+             FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id, file_no`,
+        [agentId, String(JOB_PENDING_SECONDS)]
+    );
+    return r.rows[0] || null;
+}
+
+app.post('/api/agent/poll', async (req, res) => {
+    const { agent_id, version, butunlesik_user } = req.body || {};
+    if (!isValidAgentId(agent_id)) return res.status(400).json({ error: 'Geçersiz eklenti kimliği.' });
+    const wait = req.body && req.body.wait === false ? 0 : AGENT_POLL_WAIT_MS;
+    try {
+        await ensureExternalTables();
+        const heartbeat = () => pool.query(
+            `INSERT INTO external_agents (agent_id, user_id, username, agent_version, butunlesik_user, last_seen)
+             VALUES ($1, $2, $3, $4, $5, NOW())
+             ON CONFLICT (agent_id) DO UPDATE SET user_id = $2, username = $3, agent_version = $4,
+                 butunlesik_user = $5, last_seen = NOW()`,
+            [agent_id, req.agent.id, req.agent.username, String(version || ''), butunlesik_user ? String(butunlesik_user).slice(0, 200) : null]
+        );
+        await heartbeat();
+
+        // Uzun yoklama: iş gelene ya da süre dolana kadar saniyede bir bak.
+        const deadline = Date.now() + wait;
+        let closed = false;
+        res.on('close', () => { if (!res.writableEnded) closed = true; });
+        for (;;) {
+            const job = await claimNextJob(agent_id);
+            if (job) return res.json({ job });
+            if (closed || Date.now() >= deadline) break;
+            await sleep(1000);
+        }
+        await heartbeat();
+        res.json({ job: null });
+    } catch (error) {
+        console.error('Agent poll error:', error);
+        res.status(500).json({ error: 'Yoklama başarısız.' });
+    }
+});
+
+app.post('/api/agent/jobs/:id/result', async (req, res) => {
+    const { agent_id, result, error } = req.body || {};
+    if (!isValidAgentId(agent_id)) return res.status(400).json({ error: 'Geçersiz eklenti kimliği.' });
+    try {
+        await ensureExternalTables();
+        const r = await pool.query(
+            `UPDATE external_fetch_jobs
+             SET status = $1, result = $2, error = $3, finished_at = NOW()
+             WHERE id = $4 AND agent_id = $5 AND status = 'processing'
+             RETURNING id`,
+            [
+                error ? 'error' : 'done',
+                error ? null : JSON.stringify(result || {}),
+                error ? String(error).slice(0, 1000) : null,
+                req.params.id,
+                agent_id
+            ]
+        );
+        if (r.rows.length === 0) return res.status(404).json({ error: 'İş bulunamadı ya da zaman aşımına uğradı.' });
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('Agent result error:', err);
+        res.status(500).json({ error: 'Sonuç kaydedilemedi.' });
+    }
 });
 
 // Routes

@@ -1,0 +1,437 @@
+/*
+ * Bütünleşik sistem istemcisi ve veri ayrıştırıcısı.
+ *
+ * Tarayıcıda açık olan Bütünleşik oturumunun çerezleriyle
+ * /VO/messagebroker/amf adresine Flash uygulamasının gönderdiği isteklerin
+ * aynısını gönderir, dönen yapıları SYDV formunun beklediği biçime çevirir.
+ */
+(function (root) {
+    'use strict';
+
+    const { encodeRequest, decodeResponse, ArrayCollection, TypedObject } = root.SydvAmf;
+
+    const BASE_URL = 'https://butunlesik.aile.gov.tr/VO';
+    const AMF_URL = BASE_URL + '/messagebroker/amf';
+
+    const CITIZEN_CLASS = 'tr.gov.tubitak.uekae.g222.sydgm.houseoperation.citizen.entity.Citizen';
+    const HOUSE_RECORD_CLASS = 'tr.gov.tubitak.uekae.g222.sydgm.houseoperation.houserecord.entity.HouseRecord';
+
+    const REMOTING_MEMBERS = ['operation', 'source', 'timeToLive', 'body', 'clientId', 'headers', 'destination', 'messageId', 'timestamp'];
+    const COMMAND_MEMBERS = ['operation', 'correlationId', 'timeToLive', 'body', 'clientId', 'headers', 'destination', 'messageId', 'timestamp'];
+
+    class ButunlesikError extends Error {
+        constructor(code, message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    const SESSION_MESSAGE = 'Bütünleşik sistemde oturum açık değil ya da süresi dolmuş. ' +
+        'Lütfen Bütünleşik sisteme giriş yapıp tekrar deneyin.';
+
+    function uuid() {
+        const hex = [];
+        const bytes = new Uint8Array(16);
+        (root.crypto || globalThis.crypto).getRandomValues(bytes);
+        for (const b of bytes) hex.push(b.toString(16).padStart(2, '0'));
+        const s = hex.join('').toUpperCase();
+        return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
+    }
+
+    class ButunlesikClient {
+        /**
+         * @param {object} opts
+         * @param {Function} [opts.fetch] Test için değiştirilebilir fetch.
+         */
+        constructor(opts) {
+            this.fetch = (opts && opts.fetch) || root.fetch.bind(root);
+            this.dsId = null;
+            this.seq = 0;
+        }
+
+        async post(message) {
+            const responseUri = '/' + (++this.seq);
+            const payload = encodeRequest([{ responseUri, body: message }]);
+            let res;
+            try {
+                res = await this.fetch(AMF_URL, {
+                    method: 'POST',
+                    credentials: 'include',
+                    redirect: 'manual',
+                    headers: { 'Content-Type': 'application/x-amf' },
+                    body: payload
+                });
+            } catch (e) {
+                throw new ButunlesikError('NETWORK', 'Bütünleşik sisteme ulaşılamadı: ' + e.message);
+            }
+
+            const type = (res.headers.get('content-type') || '').toLowerCase();
+            if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 403 ||
+                (res.status >= 300 && res.status < 400) || type.indexOf('text/html') !== -1) {
+                throw new ButunlesikError('SESSION', SESSION_MESSAGE);
+            }
+            if (!res.ok) {
+                throw new ButunlesikError('HTTP', 'Bütünleşik sistem hata döndürdü (HTTP ' + res.status + ').');
+            }
+
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            const messages = decodeResponse(bytes);
+            const msg = messages.find(m => m.target.indexOf(responseUri + '/') === 0) || messages[0];
+            if (!msg) throw new ButunlesikError('PROTOCOL', 'Bütünleşik sistemden boş yanıt geldi.');
+
+            if (/\/onStatus$/.test(msg.target)) {
+                const err = msg.body || {};
+                const text = [err.faultString, err.faultDetail, err.faultCode].filter(Boolean).join(' ');
+                if (/session|oturum|login|authenticat|credential|not ?valid|FlexClient/i.test(text)) {
+                    throw new ButunlesikError('SESSION', SESSION_MESSAGE);
+                }
+                throw new ButunlesikError('FAULT', 'Bütünleşik sistem hatası: ' + (err.faultString || 'bilinmeyen hata'));
+            }
+            return msg.body;
+        }
+
+        async ensureClient() {
+            if (this.dsId) return this.dsId;
+            const ack = await this.post(new TypedObject('flex.messaging.messages.CommandMessage', COMMAND_MEMBERS, {
+                operation: 5, // CLIENT_PING
+                correlationId: '',
+                timeToLive: 0,
+                body: {},
+                clientId: null,
+                headers: { DSMessagingVersion: 1, DSId: 'nil' },
+                destination: '',
+                messageId: uuid(),
+                timestamp: 0
+            }));
+            this.dsId = (ack && ack.headers && ack.headers.DSId) || null;
+            if (!this.dsId) throw new ButunlesikError('PROTOCOL', 'Bütünleşik sistemle bağlantı kurulamadı (DSId alınamadı).');
+            return this.dsId;
+        }
+
+        async call(destination, operation, args) {
+            await this.ensureClient();
+            const make = () => new TypedObject('flex.messaging.messages.RemotingMessage', REMOTING_MEMBERS, {
+                operation,
+                source: null,
+                timeToLive: 0,
+                body: args,
+                clientId: null,
+                headers: { DSId: this.dsId, DSEndpoint: 'my-amf' },
+                destination,
+                messageId: uuid(),
+                timestamp: 0
+            });
+            try {
+                const ack = await this.post(make());
+                return ack ? ack.body : null;
+            } catch (e) {
+                // DSId geçersizleşmiş olabilir: bir kez yeniden bağlanıp dene.
+                if (e.code === 'SESSION' && this.dsId) {
+                    this.dsId = null;
+                    await this.ensureClient();
+                    const ack = await this.post(make());
+                    return ack ? ack.body : null;
+                }
+                throw e;
+            }
+        }
+
+        /** Oturumu doğrular, giriş yapan personelin adını döndürür. */
+        async whoAmI() {
+            const info = await this.call('LoginManager', 'getApplicationStartUpInformation', []);
+            const user = (info && info.user) || {};
+            const name = [user.name, user.surname].filter(Boolean).join(' ');
+            const foundation = user.foundation;
+            return {
+                name: name || user.username || null,
+                foundation: (foundation && foundation.foundationName) || null
+            };
+        }
+
+        /** Bir hane için SYDV formunun ihtiyaç duyduğu tüm bilgileri toplar. */
+        async fetchHousehold(fileNo) {
+            const id = parseHouseholdId(fileNo);
+            const warnings = [];
+            const attempt = async (label, fn) => {
+                try {
+                    return await fn();
+                } catch (e) {
+                    if (e.code === 'SESSION' || e.code === 'NETWORK') throw e;
+                    warnings.push(label + ': ' + e.message);
+                    return null;
+                }
+            };
+
+            // Oturumu ve hane kaydını ilk istekte doğrula: burada hata
+            // alınırsa devam etmenin anlamı yok.
+            const houseRecords = await this.call('SearchManager', 'getEntitiesWithTouchedProperties', [
+                HOUSE_RECORD_CLASS, 'id', [id],
+                new ArrayCollection([
+                    'owner.currentAddress.district.city',
+                    'owner.currentAddress.district.foundation',
+                    'houseRecordLabelList',
+                    'currentFoundation',
+                    'localSocialInvestigationList'
+                ]),
+                true, null
+            ]);
+            const houseRecord = Array.isArray(houseRecords) ? houseRecords[0] : null;
+            if (!houseRecord) {
+                throw new ButunlesikError('NOT_FOUND', `${id} numaralı hane Bütünleşik sistemde bulunamadı.`);
+            }
+
+            const citizens = await attempt('Hane üyeleri', () =>
+                this.call('SearchManager', 'getEntitiesWithTouchedProperties', [
+                    CITIZEN_CLASS, 'activeHouseRecord.id', [id],
+                    new ArrayCollection(['citizenLabelList']), false, null
+                ]));
+            const central = await attempt('Merkezi sorgu özeti', () =>
+                this.call('CentralInvestigationManager', 'getCentralInvestigationSummaryOfHouseRecord', [id]));
+            const snt = await attempt('Şartlı nakit özeti', () =>
+                this.call('ConditionalAidManager', 'getSNTSummaryOfHouseRecord', [id]));
+            const income = await attempt('Gelir testi özeti', () =>
+                this.call('HouseRecordManager', 'getIncomeTestAndSummaryInfoOfHouseRecord', [id]));
+            const aids = await attempt('Yardım özeti', () =>
+                this.call('AidManager', 'getAidSummaryOfHouseRecord', [id]));
+
+            const result = buildPerson({
+                fileNo: String(fileNo).trim(),
+                houseRecord,
+                citizens: Array.isArray(citizens) ? citizens : [],
+                centralSummary: typeof central === 'string' ? central : '',
+                sntSummary: typeof snt === 'string' ? snt : '',
+                incomeSummary: typeof income === 'string' ? income : '',
+                aidSummary: typeof aids === 'string' ? aids : ''
+            });
+            result.warnings = warnings;
+            return result;
+        }
+    }
+
+    function parseHouseholdId(fileNo) {
+        const digits = String(fileNo || '').trim();
+        if (!/^\d{1,12}$/.test(digits)) {
+            throw new ButunlesikError('INPUT', 'Dosya No yalnızca rakamlardan oluşmalı (Bütünleşik hane numarası).');
+        }
+        return Number(digits);
+    }
+
+    // ------------------------------------------------------------ Ayrıştırma
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+
+    /**
+     * AMF tarihleri UTC milisaniye olarak gelir; sunucu Türkiye saatinde
+     * gece yarısını kaydettiği için UTC+3'e kaydırıp tarih kısmını alıyoruz.
+     */
+    function isoDate(d) {
+        if (!(d instanceof Date) || isNaN(d.getTime())) return '';
+        const t = new Date(d.getTime() + 3 * 3600 * 1000);
+        return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`;
+    }
+
+    function fullName(c) {
+        return [c && c.name, c && c.surname].filter(Boolean).join(' ').trim();
+    }
+
+    function validPhone(p) {
+        const s = String(p || '').replace(/\D/g, '');
+        if (/^5\d{9}$/.test(s)) return '0' + s;
+        if (/^05\d{9}$/.test(s)) return s;
+        return '';
+    }
+
+    function formatAddress(a) {
+        if (!a) return '';
+        const parts = [];
+        if (a.mahalle) parts.push(a.mahalle);
+        if (a.csmb) parts.push(a.csmb);
+        if (a.koy && !a.mahalle) parts.push(a.koy);
+        if (a.disKapiNo) parts.push('No: ' + a.disKapiNo + (a.icKapiNo ? '/' + a.icKapiNo : ''));
+        const district = a.district || {};
+        const ilce = district.districtName || '';
+        const il = (district.city && district.city.cityName) || '';
+        if (ilce && il) parts.push(ilce + '/' + il);
+        else if (ilce || il) parts.push(ilce || il);
+        return parts.join(' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function stripHtml(s) {
+        return String(s || '').replace(/<[^>]+>/g, '').replace(/\r/g, '\n').trim();
+    }
+
+    function parseMoney(s) {
+        // "1.234,56" -> "1234.56"
+        return String(s).replace(/\./g, '').replace(',', '.');
+    }
+
+    const CENTRAL_PROGRAMS = [
+        ['Engelli Aylığı', ['engelli aylığı', 'engelli yakını aylığı']],
+        ['Yaşlı Aylığı', ['yaşlı aylığı', '65 yaş aylığı']],
+        ['Elektrik Tüketim Desteği', ['elektrik tüketim']],
+        ['Şartlı Eğitim Sağlık', ['şartlı eğitim', 'şartlı sağlık', 'şartlı gebelik', 'şartlı nakit']],
+        ['Doğalgaz Tüketim Desteği', ['doğalgaz tüketim', 'doğal gaz tüketim']],
+        ['E.V.E.K', ['eşi vefat']]
+    ];
+
+    function trLower(s) {
+        return String(s || '').toLocaleLowerCase('tr-TR');
+    }
+
+    function detectCentralPrograms(texts) {
+        const all = trLower(texts.join('\n'));
+        return CENTRAL_PROGRAMS.filter(([, keys]) => keys.some(k => all.indexOf(k) !== -1)).map(([name]) => name);
+    }
+
+    function socialSecurityFrom(text) {
+        // Örnek: "Sağlık Güvencesi(60/g İsteğe Bağlı GSS Primi Ödeyenler-Kendisi)"
+        const re = /Sağlık Güvencesi\(([^)]*)\)/gi;
+        let fallback = '';
+        let m;
+        while ((m = re.exec(text))) {
+            const sg = trLower(m[1]);
+            let val = '';
+            if (sg.indexOf('60/c3') !== -1 && sg.indexOf('65 yaş') !== -1) val = '65 Maaşı';
+            else if (sg.indexOf('60/c1') !== -1) val = 'G0';
+            else if (sg.indexOf('60/g') !== -1) val = 'G1';
+            else if (sg.indexOf('yaşlılık') !== -1 || sg.indexOf('ölüm') !== -1 || sg.indexOf('emekli') !== -1) val = 'Emekli';
+            else if (sg.indexOf('zorunlu sigortalı') !== -1) val = 'SGK';
+            if (!val) continue;
+            if (sg.indexOf('kendisi') !== -1) return val;
+            if (!fallback) fallback = val;
+        }
+        return fallback;
+    }
+
+    /**
+     * Merkezi sorgu özetinden kişi/yakınlık listesi çıkarır.
+     * Biçim: "<b>AD SOYAD</b> <b>(52</b>- <b>Kendisi)</b> ..."
+     */
+    function parseMembers(text) {
+        const members = [];
+        const re = /<b>([^<]+)<\/b>\s*<b>\((\d+)<\/b>\s*-\s*<b>([^<)]+)\)?<\/b>/gi;
+        let m;
+        while ((m = re.exec(text))) {
+            members.push({ name: m[1].trim(), age: Number(m[2]), relation: m[3].trim() });
+        }
+        return members;
+    }
+
+    const TR_MONTHS = {
+        'ocak': '01', 'şubat': '02', 'mart': '03', 'nisan': '04', 'mayıs': '05', 'haziran': '06',
+        'temmuz': '07', 'ağustos': '08', 'eylül': '09', 'ekim': '10', 'kasım': '11', 'aralık': '12'
+    };
+
+    function parseTurkishDate(s) {
+        s = String(s || '').trim();
+        let m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+        if (m) return `${m[3]}-${pad2(m[2])}-${pad2(m[1])}`;
+        m = s.match(/^(\d{1,2})\s+(\S+)\s+(\d{4})$/);
+        if (m && TR_MONTHS[trLower(m[2])]) return `${m[3]}-${TR_MONTHS[trLower(m[2])]}-${pad2(m[1])}`;
+        return null;
+    }
+
+    function mapAidType(raw) {
+        const t = trLower(raw);
+        if (t.indexOf('eğitim') !== -1) return 'Eğitim Yardımı';
+        if (t.indexOf('gıda') !== -1) return 'Gıda Yardımı';
+        if (t.indexOf('kömür') !== -1 || t.indexOf('tki') !== -1) return 'Kömür Yardımı';
+        if (t.indexOf('sağlık') !== -1) return 'Sağlık Yardımı';
+        if (t.indexOf('aile') !== -1) return 'Aile Yardımı';
+        if (t.indexOf('eşya') !== -1) return 'Ev Eşyası Yardımı';
+        if (t.indexOf('kira') !== -1) return 'Kira Yardımı';
+        if (t.indexOf('nakit') !== -1) return 'Nakit Yardım';
+        if (t.indexOf('yol') !== -1) return 'Yol Yardımı';
+        if (t.indexOf('doğalgaz') !== -1 || t.indexOf('doğal gaz') !== -1) return 'Doğalgaz Desteği';
+        if (t.indexOf('shçek') !== -1) return 'SHÇEK';
+        if (t.indexOf('65') !== -1) return 'Yaşlı Aylığı';
+        if (t.indexOf('engelli') !== -1) return 'Engelli Aylığı';
+        return 'Diğer';
+    }
+
+    /**
+     * Yardım özeti tek satır gelir:
+     * "<b>TÜR</b>   20 Şubat 2026   Tamamlandı   2.000,00TL<b>TÜR</b>..."
+     */
+    function parseAids(text) {
+        const out = [];
+        for (const seg of String(text || '').split('<b>')) {
+            if (seg.indexOf('</b>') === -1) continue;
+            const [typePart, rest] = seg.split('</b>');
+            const fields = rest.split(/\s{3,}|\n/).map(s => s.trim()).filter(Boolean);
+            const date = parseTurkishDate(fields[0]);
+            const status = fields[1] || '';
+            const amountField = fields.find(f => /TL\s*$/i.test(f));
+            if (!date || !amountField) continue; // tutarı olmayan (reddedilen vb.) kayıtları atla
+            if (/redd|fesh|iptal/i.test(status)) continue;
+            out.push({
+                type: mapAidType(typePart),
+                raw_type: typePart.trim(),
+                date,
+                status,
+                amount: amountField.replace(/TL/i, '').replace(/\s/g, '')
+            });
+        }
+        return out.sort((a, b) => (a.date < b.date ? 1 : -1));
+    }
+
+    function parseIncome(text) {
+        const out = { description: '', total: '', perCapita: '' };
+        const m = String(text || '').match(/Ziyareti A[çc][ıi]klamas[ıi]\s*:\s*<\/b>([\s\S]*?)(?:<b>|$)/i);
+        if (!m) return out;
+        out.description = stripHtml(m[1]).replace(/\n{2,}/g, '\n');
+        const total = out.description.match(/TOPLAM\s*:\s*([\d.]+(?:,\d+)?)/i);
+        if (total) out.total = parseMoney(total[1]);
+        const per = out.description.match(/K[İI]Ş[İI]\s*BA[ŞS][İI]\s+AYLIK[^:]*:\s*([\d.]+(?:,\d+)?)/i);
+        if (per) out.perCapita = parseMoney(per[1]);
+        return out;
+    }
+
+    const CHILD_RE = /(oğlu|kızı)/i;
+    const SPOUSE_RE = /^eşi$/i;
+    const SELF_RE = /^kendisi$/i;
+
+    function buildPerson(src) {
+        const hr = src.houseRecord || {};
+        const owner = hr.owner || {};
+        const members = parseMembers(src.centralSummary);
+        const income = parseIncome(src.incomeSummary);
+
+        const ownerMember = members.find(m => SELF_RE.test(m.relation));
+        const spouse = members.find(m => SPOUSE_RE.test(m.relation));
+        const children = members.filter(m => CHILD_RE.test(m.relation));
+
+        const phone = validPhone(owner.mobilePhoneNumber) || validPhone(hr.mobilePhoneNumber);
+
+        let householdSize = src.citizens.length || members.length;
+        if (!householdSize && (owner.name || ownerMember)) householdSize = 1;
+
+        return {
+            file_no: src.fileNo,
+            full_name: fullName(owner) || (ownerMember ? ownerMember.name : ''),
+            national_id: /^[1-9]\d{10}$/.test(String(owner.citizenNo || '')) ? String(owner.citizenNo) : '',
+            birth_date: isoDate(owner.birthdate),
+            phone,
+            spouse_name: spouse ? spouse.name : '',
+            address: formatAddress(owner.currentAddress),
+            household_description: income.description,
+            household_size: householdSize || '',
+            children_count: members.length ? children.length : '',
+            household_income: income.total,
+            per_capita_income: income.perCapita,
+            social_security: socialSecurityFrom(src.centralSummary),
+            central_programs: detectCentralPrograms([src.centralSummary, src.sntSummary, src.incomeSummary]),
+            assistance_records: parseAids(src.aidSummary).slice(0, 3),
+            members
+        };
+    }
+
+    root.SydvButunlesik = {
+        ButunlesikClient,
+        ButunlesikError,
+        BASE_URL,
+        AMF_URL,
+        // Test için dışa açık
+        _internal: { buildPerson, parseMembers, parseAids, parseIncome, socialSecurityFrom, detectCentralPrograms, parseTurkishDate }
+    };
+})(typeof self !== 'undefined' ? self : globalThis);
