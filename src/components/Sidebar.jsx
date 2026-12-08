@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Users, FileText, X, LogOut, ShieldCheck } from 'lucide-react';
+import { LayoutDashboard, Users, FileText, X, LogOut, ShieldCheck, KeyRound } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export function Sidebar({ isOpen, setIsOpen }) {
@@ -72,6 +72,15 @@ export function Sidebar({ isOpen, setIsOpen }) {
                             <p className="text-sm font-semibold text-slate-900 truncate">{user?.full_name || user?.username || 'Kullanıcı'}</p>
                             <p className="text-xs text-slate-500 truncate">{user?.username}</p>
                         </div>
+                        <NavLink
+                            to="/account"
+                            onClick={() => setIsOpen(false)}
+                            className={({ isActive }) => `p-2 rounded-lg transition-colors ${isActive ? 'text-indigo-700 bg-indigo-50' : 'text-slate-500 hover:text-indigo-600 hover:bg-indigo-50'}`}
+                            title="Hesabım / Şifre Değiştir"
+                            aria-label="Hesabım / Şifre Değiştir"
+                        >
+                            <KeyRound size={18} />
+                        </NavLink>
                         <button
                             onClick={logout}
                             className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors"
