@@ -265,7 +265,19 @@ function startLoop() {
 
 // ------------------------------------------------------------ Açılır pencere
 
+// SYDV giriş ekranı listede "Okan POLAT" gösterir ama kullanıcı adı
+// "okanpolat" biçimindedir: görünen ad yazılırsa kullanıcı adına çevir.
+function normalizeUsername(name) {
+    const map = { 'ç': 'c', 'ğ': 'g', 'ı': 'i', 'ö': 'o', 'ş': 's', 'ü': 'u', 'â': 'a', 'î': 'i', 'û': 'u' };
+    return String(name || '')
+        .trim()
+        .toLocaleLowerCase('tr-TR')
+        .replace(/[çğıöşüâîû]/g, ch => map[ch])
+        .replace(/\s+/g, '');
+}
+
 async function login({ sydvUrl, username, password }) {
+    username = normalizeUsername(username);
     const base = normalizeUrl(sydvUrl);
     if (!base) throw new Error('SYDV adresini girin.');
     const loginRes = await fetch(base + '/api/auth/login', {
