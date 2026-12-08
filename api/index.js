@@ -163,23 +163,65 @@ const upload = multer({ storage });
 // Auth Middleware
 const SECRET_KEY = process.env.SECRET_KEY || 'dev-secret-key';
 
+// Kullanıcı tablosunda rol sütununu garanti eder; hiç yönetici yoksa
+// ADMIN_USERNAME (varsayılan: okanpolat) hesabını yönetici yapar.
+const DEFAULT_ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'okanpolat';
+let usersSchemaPromise = null;
+function ensureUsersSchema() {
+    if (!usersSchemaPromise) {
+        usersSchemaPromise = (async () => {
+            await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'user'`);
+            await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`);
+            await pool.query(
+                `UPDATE users SET role = 'admin'
+                 WHERE username = $1 AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')`,
+                [DEFAULT_ADMIN_USERNAME]
+            );
+        })().catch((err) => {
+            usersSchemaPromise = null;
+            throw err;
+        });
+    }
+    return usersSchemaPromise;
+}
+
+// Token'ı doğrular ve kullanıcıyı veritabanından okur: silinen kullanıcı
+// erişimini hemen kaybeder, rol değişiklikleri anında geçerli olur.
 const authenticateToken = (req, res, next) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
 
     if (!token) return res.status(401).json({ error: 'Token bulunamadı' });
 
-    jwt.verify(token, SECRET_KEY, (err, user) => {
+    jwt.verify(token, SECRET_KEY, async (err, payload) => {
         if (err) return res.status(403).json({ error: 'Token geçersiz' });
-        req.user = user;
-        next();
+        try {
+            await ensureUsersSchema();
+            const r = await pool.query('SELECT id, username, full_name, role FROM users WHERE id = $1', [payload.id]);
+            if (r.rows.length === 0) {
+                return res.status(401).json({ error: 'Kullanıcı hesabı bulunamadı' });
+            }
+            req.user = r.rows[0];
+            next();
+        } catch (error) {
+            console.error('Auth lookup error:', error);
+            res.status(500).json({ error: 'Kimlik doğrulanamadı' });
+        }
     });
+};
+
+const requireAdmin = (req, res, next) => {
+    if (req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'Bu işlem için yönetici yetkisi gerekir' });
+    }
+    next();
 };
 
 // Auth Routes
 app.post('/api/auth/login', async (req, res) => {
     const { username, password } = req.body;
     try {
+        await ensureUsersSchema();
         const result = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
         if (result.rows.length === 0) {
             return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı' });
@@ -192,7 +234,7 @@ app.post('/api/auth/login', async (req, res) => {
         }
 
         const token = jwt.sign(
-            { id: user.id, username: user.username, full_name: user.full_name },
+            { id: user.id, username: user.username, full_name: user.full_name, role: user.role || 'user' },
             SECRET_KEY,
             { expiresIn: '24h' }
         );
@@ -202,7 +244,8 @@ app.post('/api/auth/login', async (req, res) => {
             user: {
                 id: user.id,
                 username: user.username,
-                full_name: user.full_name
+                full_name: user.full_name,
+                role: user.role || 'user'
             }
         });
     } catch (error) {
@@ -264,6 +307,142 @@ app.post('/api/auth/change-password', authenticateToken, async (req, res) => {
     } catch (error) {
         console.error('Change password error:', error);
         res.status(500).json({ error: 'Şifre değiştirilemedi' });
+    }
+});
+
+// --- Yönetici: kullanıcı yönetimi ---
+const USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
+const VALID_ROLES = ['user', 'admin'];
+
+function validateNewPassword(pw) {
+    if (typeof pw !== 'string' || pw.length < MIN_PASSWORD_LENGTH) {
+        return `Şifre en az ${MIN_PASSWORD_LENGTH} karakter olmalıdır`;
+    }
+    if (pw.length > 72) return 'Şifre en fazla 72 karakter olabilir';
+    return null;
+}
+
+async function countOtherAdmins(excludeId) {
+    const r = await pool.query(`SELECT COUNT(*)::int AS n FROM users WHERE role = 'admin' AND id <> $1`, [excludeId]);
+    return r.rows[0].n;
+}
+
+app.use('/api/admin', authenticateToken, requireAdmin);
+
+app.get('/api/admin/users', async (req, res) => {
+    try {
+        const r = await pool.query(
+            `SELECT id, username, full_name, COALESCE(role, 'user') AS role, created_at
+             FROM users ORDER BY full_name NULLS LAST, username`
+        );
+        res.json({ users: r.rows });
+    } catch (error) {
+        console.error('Admin list users error:', error);
+        res.status(500).json({ error: 'Kullanıcılar alınamadı' });
+    }
+});
+
+app.post('/api/admin/users', async (req, res) => {
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const fullName = String(req.body?.full_name || '').trim();
+    const password = req.body?.password;
+    const role = req.body?.role || 'user';
+
+    if (!USERNAME_RE.test(username)) {
+        return res.status(400).json({ error: 'Kullanıcı adı 3-32 karakter olmalı; yalnızca küçük harf (a-z), rakam, nokta, tire ve alt çizgi içerebilir' });
+    }
+    if (!fullName) return res.status(400).json({ error: 'Ad soyad zorunludur' });
+    if (fullName.length > 100) return res.status(400).json({ error: 'Ad soyad çok uzun' });
+    if (!VALID_ROLES.includes(role)) return res.status(400).json({ error: 'Geçersiz rol' });
+    const pwError = validateNewPassword(password);
+    if (pwError) return res.status(400).json({ error: pwError });
+
+    try {
+        const hashed = await bcrypt.hash(password, 10);
+        const r = await pool.query(
+            `INSERT INTO users (username, password, full_name, role) VALUES ($1, $2, $3, $4)
+             RETURNING id, username, full_name, role, created_at`,
+            [username, hashed, fullName, role]
+        );
+        res.status(201).json({ user: r.rows[0] });
+    } catch (error) {
+        if (error.code === '23505') {
+            return res.status(409).json({ error: 'Bu kullanıcı adı zaten kullanılıyor' });
+        }
+        console.error('Admin create user error:', error);
+        res.status(500).json({ error: 'Kullanıcı eklenemedi' });
+    }
+});
+
+app.put('/api/admin/users/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Geçersiz kullanıcı' });
+    const fullName = req.body?.full_name !== undefined ? String(req.body.full_name).trim() : undefined;
+    const role = req.body?.role;
+
+    if (fullName !== undefined && (!fullName || fullName.length > 100)) {
+        return res.status(400).json({ error: 'Ad soyad geçersiz' });
+    }
+    if (role !== undefined && !VALID_ROLES.includes(role)) {
+        return res.status(400).json({ error: 'Geçersiz rol' });
+    }
+
+    try {
+        const existing = await pool.query('SELECT id, role FROM users WHERE id = $1', [id]);
+        if (existing.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
+        if (role === 'user' && existing.rows[0].role === 'admin') {
+            if (id === req.user.id) {
+                return res.status(400).json({ error: 'Kendi yönetici yetkinizi kaldıramazsınız' });
+            }
+            if (await countOtherAdmins(id) === 0) {
+                return res.status(400).json({ error: 'Sistemde en az bir yönetici kalmalıdır' });
+            }
+        }
+        const r = await pool.query(
+            `UPDATE users SET full_name = COALESCE($1, full_name), role = COALESCE($2, role)
+             WHERE id = $3 RETURNING id, username, full_name, role, created_at`,
+            [fullName ?? null, role ?? null, id]
+        );
+        res.json({ user: r.rows[0] });
+    } catch (error) {
+        console.error('Admin update user error:', error);
+        res.status(500).json({ error: 'Kullanıcı güncellenemedi' });
+    }
+});
+
+app.post('/api/admin/users/:id/password', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Geçersiz kullanıcı' });
+    const pwError = validateNewPassword(req.body?.new_password);
+    if (pwError) return res.status(400).json({ error: pwError });
+
+    try {
+        const hashed = await bcrypt.hash(req.body.new_password, 10);
+        const r = await pool.query('UPDATE users SET password = $1 WHERE id = $2 RETURNING username', [hashed, id]);
+        if (r.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
+        res.json({ success: true, message: `${r.rows[0].username} kullanıcısının şifresi değiştirildi.` });
+    } catch (error) {
+        console.error('Admin set password error:', error);
+        res.status(500).json({ error: 'Şifre değiştirilemedi' });
+    }
+});
+
+app.delete('/api/admin/users/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Geçersiz kullanıcı' });
+    if (id === req.user.id) return res.status(400).json({ error: 'Kendi hesabınızı silemezsiniz' });
+
+    try {
+        const existing = await pool.query('SELECT id, role FROM users WHERE id = $1', [id]);
+        if (existing.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
+        if (existing.rows[0].role === 'admin' && await countOtherAdmins(id) === 0) {
+            return res.status(400).json({ error: 'Sistemde en az bir yönetici kalmalıdır' });
+        }
+        await pool.query('DELETE FROM users WHERE id = $1', [id]);
+        res.json({ success: true });
+    } catch (error) {
+        console.error('Admin delete user error:', error);
+        res.status(500).json({ error: 'Kullanıcı silinemedi' });
     }
 });
 
@@ -443,8 +622,16 @@ const authenticateAgent = (req, res, next) => {
         if (err || payload.scope !== 'agent') {
             return res.status(401).json({ error: 'Eklenti anahtarı geçersiz. Eklentiden tekrar giriş yapın.' });
         }
-        req.agent = payload;
-        next();
+        pool.query('SELECT 1 FROM users WHERE id = $1', [payload.id]).then((r) => {
+            if (r.rows.length === 0) {
+                return res.status(401).json({ error: 'Kullanıcı hesabı bulunamadı. Eklentiden tekrar giriş yapın.' });
+            }
+            req.agent = payload;
+            next();
+        }).catch((error) => {
+            console.error('Agent auth lookup error:', error);
+            res.status(500).json({ error: 'Kimlik doğrulanamadı' });
+        });
     });
 };
 

@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Users, FileText, X, LogOut, ShieldCheck, KeyRound } from 'lucide-react';
+import { LayoutDashboard, Users, FileText, X, LogOut, ShieldCheck, KeyRound, UserCog } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export function Sidebar({ isOpen, setIsOpen }) {
@@ -9,6 +9,7 @@ export function Sidebar({ isOpen, setIsOpen }) {
         { to: "/", icon: LayoutDashboard, label: "Ana Sayfa" },
         { to: "/persons", icon: Users, label: "Haneler" },
         { to: "/agendas", icon: FileText, label: "Gündemler" },
+        ...(user?.role === 'admin' ? [{ to: "/users", icon: UserCog, label: "Kullanıcılar" }] : []),
     ];
 
     return (
