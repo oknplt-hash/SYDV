@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../api';
 
 import { useNavigate, useParams } from 'react-router-dom';
@@ -20,6 +20,7 @@ import {
     useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 const HELP_TYPES = [
     "Gıda Yardımı",
@@ -194,6 +195,23 @@ export function AgendaForm() {
     const [items, setItems] = useState([]);
     const [loading, setLoading] = useState(false);
     const [initialLoading, setInitialLoading] = useState(isEditing);
+
+    // Gündem silme
+    const [deleteOpen, setDeleteOpen] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
+    const closeDelete = useCallback(() => { setDeleteOpen(false); setDeleteError(''); }, []);
+    const handleDeleteAgenda = async () => {
+        setDeleting(true);
+        setDeleteError('');
+        try {
+            await api.delete(`/agenda/${id}`);
+            navigate('/agendas', { replace: true });
+        } catch (error) {
+            setDeleteError(error.response?.data?.error || 'Gündem silinemedi. Lütfen tekrar deneyin.');
+            setDeleting(false);
+        }
+    };
 
     // Search state
     const [searchQuery, setSearchQuery] = useState('');
@@ -534,6 +552,15 @@ export function AgendaForm() {
                                         {loading ? <Loader2 className="animate-spin" size={18} /> : <Save size={18} />}
                                         {isEditing ? 'Değişiklikleri Kaydet' : 'Gündemi Oluştur'}
                                     </button>
+                                    {isEditing && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setDeleteOpen(true)}
+                                            className="w-full inline-flex items-center justify-center rounded-xl border border-rose-200 text-rose-600 font-semibold h-11 text-sm hover:bg-rose-50 transition-colors gap-2"
+                                        >
+                                            <Trash2 size={16} /> Gündemi Sil
+                                        </button>
+                                    )}
                                 </form>
                             </div>
                         </div>
@@ -621,6 +648,23 @@ export function AgendaForm() {
                     </div>
                 </div>
             </div>
+
+            <ConfirmDialog
+                open={deleteOpen}
+                title="Gündem silinsin mi?"
+                message={
+                    <>
+                        <strong className="text-slate-900">{formData.title || 'Bu gündem'}</strong> ve içindeki{' '}
+                        <strong className="text-slate-900">{items.length} madde</strong> kalıcı olarak silinecek.
+                        Hane kayıtları silinmez. Bu işlem geri alınamaz.
+                    </>
+                }
+                confirmLabel="Gündemi Sil"
+                busy={deleting}
+                error={deleteError}
+                onConfirm={handleDeleteAgenda}
+                onCancel={closeDelete}
+            />
         </div>
     );
 }

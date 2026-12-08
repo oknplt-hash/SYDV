@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Users, FileText, X, LogOut } from 'lucide-react';
+import { LayoutDashboard, Users, FileText, X, LogOut, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export function Sidebar({ isOpen, setIsOpen }) {
@@ -25,10 +25,15 @@ export function Sidebar({ isOpen, setIsOpen }) {
                 fixed inset-y-0 left-0 w-64 border-r bg-card flex flex-col z-50 transition-transform duration-300 ease-in-out md:relative md:translate-x-0
                 ${isOpen ? 'translate-x-0' : '-translate-x-full'}
             `}>
-                <div className="p-6 border-b flex items-center justify-between">
-                    <div>
-                        <h1 className="text-xl font-bold text-primary">Şiran SYDV</h1>
-                        <p className="text-xs text-muted-foreground uppercase tracking-wider font-semibold">Gündem Sistemi</p>
+                <div className="h-16 px-5 border-b flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                        <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-sm">
+                            <ShieldCheck size={20} />
+                        </div>
+                        <div>
+                            <h1 className="text-base font-bold text-slate-900 leading-tight">Şiran SYDV</h1>
+                            <p className="text-[11px] text-slate-500 font-medium">Gündem Sistemi</p>
+                        </div>
                     </div>
                     <button
                         onClick={() => setIsOpen(false)}
@@ -38,37 +43,44 @@ export function Sidebar({ isOpen, setIsOpen }) {
                     </button>
                 </div>
 
-                <nav className="flex-1 p-4 space-y-2">
+                <nav className="flex-1 p-3 space-y-1">
                     {navItems.map((item) => (
                         <NavLink
                             key={item.to}
                             to={item.to}
+                            end={item.to === '/'}
                             onClick={() => setIsOpen(false)}
                             className={({ isActive }) =>
-                                `flex items-center gap-3 px-3 py-2 rounded-md transition-colors ${isActive
-                                    ? "bg-primary text-primary-foreground font-semibold"
-                                    : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+                                `flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors ${isActive
+                                    ? "bg-indigo-50 text-indigo-700 font-semibold"
+                                    : "text-slate-600 font-medium hover:bg-slate-100 hover:text-slate-900"
                                 }`
                             }
                         >
-                            <item.icon size={20} />
+                            <item.icon size={18} />
                             <span>{item.label}</span>
                         </NavLink>
                     ))}
                 </nav>
 
-                <div className="p-4 border-t space-y-2">
-                    <div className="px-3 py-2">
-                        <p className="text-xs font-bold text-muted-foreground uppercase tracking-widest leading-none mb-1">Kullanıcı</p>
-                        <p className="text-sm font-bold text-foreground truncate">{user?.full_name || user?.username || 'Giriş Yapılmadı'}</p>
+                <div className="p-3 border-t">
+                    <div className="flex items-center gap-3 px-2 py-2">
+                        <div className="w-9 h-9 shrink-0 rounded-full bg-slate-100 text-slate-700 text-xs font-bold flex items-center justify-center">
+                            {String(user?.full_name || user?.username || '?').trim().split(/\s+/).slice(0, 2).map(s => s[0]).join('').toLocaleUpperCase('tr-TR')}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                            <p className="text-sm font-semibold text-slate-900 truncate">{user?.full_name || user?.username || 'Kullanıcı'}</p>
+                            <p className="text-xs text-slate-500 truncate">{user?.username}</p>
+                        </div>
+                        <button
+                            onClick={logout}
+                            className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                            title="Güvenli Çıkış"
+                            aria-label="Güvenli Çıkış"
+                        >
+                            <LogOut size={18} />
+                        </button>
                     </div>
-                    <button
-                        onClick={logout}
-                        className="flex items-center gap-3 px-3 py-2 w-full text-rose-600 hover:bg-rose-50 transition-colors rounded-md font-bold text-sm"
-                    >
-                        <LogOut size={18} />
-                        <span>Güvenli Çıkış</span>
-                    </button>
                 </div>
             </aside>
         </>

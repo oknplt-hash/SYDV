@@ -182,13 +182,13 @@ app.post('/api/auth/login', async (req, res) => {
     try {
         const result = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
         if (result.rows.length === 0) {
-            return res.status(401).json({ error: 'Kullanıcı bulunamadı' });
+            return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı' });
         }
 
         const user = result.rows[0];
         const validPassword = await bcrypt.compare(password, user.password);
         if (!validPassword) {
-            return res.status(401).json({ error: 'Şifre hatalı' });
+            return res.status(401).json({ error: 'Kullanıcı adı veya şifre hatalı' });
         }
 
         const token = jwt.sign(
@@ -208,6 +208,17 @@ app.post('/api/auth/login', async (req, res) => {
     } catch (error) {
         console.error('Login error:', error);
         res.status(500).json({ error: 'Giriş yapılamadı' });
+    }
+});
+
+// Giriş ekranındaki kullanıcı listesi (yalnızca kullanıcı adı ve görünen ad).
+app.get('/api/auth/users', async (req, res) => {
+    try {
+        const result = await pool.query('SELECT username, full_name FROM users ORDER BY full_name NULLS LAST, username');
+        res.json({ users: result.rows });
+    } catch (error) {
+        console.error('User list error:', error);
+        res.status(500).json({ error: 'Kullanıcı listesi alınamadı' });
     }
 });
 
@@ -331,6 +342,7 @@ app.use('/api/agendas', authenticateToken);
 app.use('/api/agenda', authenticateToken);
 app.use('/api/household_image', authenticateToken);
 app.use('/api/external', authenticateToken);
+app.use('/api/stats', authenticateToken);
 
 // --- Bütünleşik Sistem Köprüsü (tarayıcı eklentisi üzerinden) ---
 //
@@ -863,6 +875,74 @@ app.delete('/api/person/:id', async (req, res) => {
 });
 
 // Agendas API
+// Ana sayfa özeti
+app.get('/api/stats/dashboard', async (req, res) => {
+    try {
+        const [households, agendas, applications, upcoming, recentAgendas, recentPersons] = await Promise.all([
+            pool.query(`
+                SELECT COUNT(*)::int AS total,
+                       COUNT(*) FILTER (WHERE created_at::timestamptz > NOW() - INTERVAL '30 days')::int AS last_30_days
+                FROM persons`),
+            pool.query('SELECT COUNT(*)::int AS total FROM agendas'),
+            pool.query('SELECT COUNT(*)::int AS total FROM agenda_items'),
+            pool.query(`
+                SELECT a.id, a.title, a.meeting_date, COUNT(ai.id)::int AS item_count
+                FROM agendas a
+                LEFT JOIN agenda_items ai ON ai.agenda_id = a.id
+                WHERE NULLIF(a.meeting_date::text, '')::date >= CURRENT_DATE
+                GROUP BY a.id
+                ORDER BY NULLIF(a.meeting_date::text, '')::date ASC
+                LIMIT 1`),
+            pool.query(`
+                SELECT a.id, a.title, a.description, a.meeting_date, a.created_at, COUNT(ai.id)::int AS item_count
+                FROM agendas a
+                LEFT JOIN agenda_items ai ON ai.agenda_id = a.id
+                GROUP BY a.id
+                ORDER BY a.created_at DESC
+                LIMIT 6`),
+            pool.query(`
+                SELECT id, file_no, full_name, created_at
+                FROM persons
+                ORDER BY created_at DESC NULLS LAST, id DESC
+                LIMIT 6`)
+        ]);
+        res.json({
+            household_count: households.rows[0].total,
+            households_last_30_days: households.rows[0].last_30_days,
+            agenda_count: agendas.rows[0].total,
+            application_count: applications.rows[0].total,
+            upcoming_meeting: upcoming.rows[0] || null,
+            recent_agendas: recentAgendas.rows,
+            recent_persons: recentPersons.rows
+        });
+    } catch (error) {
+        console.error('Dashboard stats error:', error);
+        res.status(500).json({ error: 'Özet bilgiler alınamadı' });
+    }
+});
+
+// Gündemi ve tüm maddelerini sil
+app.delete('/api/agenda/:id', async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const items = await client.query('DELETE FROM agenda_items WHERE agenda_id = $1', [req.params.id]);
+        const result = await client.query('DELETE FROM agendas WHERE id = $1 RETURNING id, title', [req.params.id]);
+        if (result.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Gündem bulunamadı' });
+        }
+        await client.query('COMMIT');
+        res.json({ message: 'Deleted', id: result.rows[0].id, deleted_items: items.rowCount });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('Agenda delete error:', error);
+        res.status(500).json({ error: 'Gündem silinemedi' });
+    } finally {
+        client.release();
+    }
+});
+
 app.get('/api/agendas', async (req, res) => {
     try {
         const result = await pool.query(`
