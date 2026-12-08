@@ -73,3 +73,4 @@ pre {
 }
 .message { margin: 4px 0 0; padding: 8px; border-radius: 6px; background: #fee2e2; color: #991b1b; }
 .message.ok { background: #dcfce7; color: #166534; }
+.tech { font-family: Consolas, monospace; word-break: break-word; }
