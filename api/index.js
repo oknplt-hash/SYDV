@@ -25,7 +25,23 @@ const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: {
         rejectUnauthorized: false
-    }
+    },
+    // Sunucusuz ortam için: boşta bağlantıyı veritabanı koparmadan biz kapatalım.
+    max: 5,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 10000,
+    keepAlive: true
+});
+
+// Veritabanı boştaki bir bağlantıyı kapattığında havuz 'error' yayar. Dinleyen
+// yoksa Node süreci çöker ve o anda süren tüm istekler yanıtsız kalır
+// (tarayıcıda "Failed to fetch" / CORS hatası olarak görünür).
+pool.on('error', (err) => {
+    console.error('PostgreSQL havuz hatası (boştaki bağlantı):', err.message);
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('Yakalanmamış promise hatası:', reason);
 });
 
 // Middleware
@@ -331,7 +347,7 @@ const AGENT_ONLINE_SECONDS = 30;   // bu süre içinde yoklama yapan eklenti "ç
 const JOB_PENDING_SECONDS = 90;    // alınmayan iş bu süreden sonra zaman aşımına düşer
 const JOB_PROCESSING_SECONDS = 90; // alınıp sonuçlanmayan iş bu süreden sonra zaman aşımına düşer
 const JOB_RETENTION_MINUTES = 30;  // kişisel veri içerdiği için sonuçlar kısa süre saklanır
-const AGENT_POLL_WAIT_MS = 7000;   // uzun yoklama süresi (Vercel süre sınırının altında)
+const AGENT_POLL_WAIT_MS = 5000;   // uzun yoklama süresi (Vercel süre sınırının epey altında)
 
 let externalTablesReady = null;
 function ensureExternalTables() {

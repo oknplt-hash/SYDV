@@ -23,6 +23,12 @@ function render(state) {
     if (!state) return;
     $('version').textContent = 'v' + state.version;
 
+    const tech = $('butunlesikTech');
+    const techText = [state.butunlesikDetail, state.lastTransport ? 'yol: ' + state.lastTransport : '']
+        .filter(Boolean).join(' — ');
+    tech.hidden = state.butunlesik === 'ok' || !state.butunlesikDetail;
+    tech.textContent = techText;
+
     const b = $('butunlesikStatus');
     if (state.butunlesik === 'ok') {
         setPill(b, 'Açık', 'ok');
@@ -54,6 +60,7 @@ function render(state) {
         : (state.sydvError || 'SYDV hesabınızla bir kez giriş yapın.');
     $('loginForm').hidden = loggedIn;
     $('connectedBox').hidden = !loggedIn;
+    $('permissionBox').hidden = !loggedIn || state.hostPermission !== false;
     if (!$('sydvUrl').value && state.sydvUrl) $('sydvUrl').value = state.sydvUrl;
     if (!$('username').value && state.username) $('username').value = state.username;
 
@@ -96,6 +103,26 @@ $('checkButunlesik').addEventListener('click', e => withButton(e.target, async (
     const r = await send({ type: 'checkButunlesik' });
     render(r.state);
 }));
+
+$('diagnose').addEventListener('click', e => withButton(e.target, async () => {
+    $('diagBox').hidden = false;
+    $('diagResult').textContent = 'Tanılama yapılıyor…';
+    const r = await send({ type: 'diagnose' });
+    $('diagResult').textContent = r.ok ? r.data : '✗ ' + r.error;
+}));
+
+$('copyDiag').addEventListener('click', () => {
+    const text = $('diagResult').textContent;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showMessage('Rapor panoya kopyalandı.', true);
+});
+
+$('grantPermission').addEventListener('click', () => send({ type: 'grantPermission' }));
 
 $('openButunlesik').addEventListener('click', () => send({ type: 'openButunlesik' }));
 

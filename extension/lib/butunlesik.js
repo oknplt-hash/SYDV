@@ -20,14 +20,46 @@
     const COMMAND_MEMBERS = ['operation', 'correlationId', 'timeToLive', 'body', 'clientId', 'headers', 'destination', 'messageId', 'timestamp'];
 
     class ButunlesikError extends Error {
-        constructor(code, message) {
+        constructor(code, message, detail) {
             super(message);
             this.code = code;
+            this.detail = detail || '';
         }
     }
 
     const SESSION_MESSAGE = 'Bütünleşik sistemde oturum açık değil ya da süresi dolmuş. ' +
         'Lütfen Bütünleşik sisteme giriş yapıp tekrar deneyin.';
+    const BLOCKED_MESSAGE = 'Bütünleşik sisteminin güvenlik duvarı eklentinin isteğini reddetti. ' +
+        'Bütünleşik sekmesinin açık olduğundan emin olup tekrar deneyin.';
+
+    function htmlSummary(html) {
+        const title = (String(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
+        const text = String(html).replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        return (title ? 'Başlık: ' + title.trim() + ' | ' : '') + text.slice(0, 240);
+    }
+
+    /** Beklenen AMF yerine gelen yanıtı (HTML, yönlendirme, 4xx/5xx) sınıflandırır. */
+    async function classifyBadResponse(res, contentType) {
+        const where = `HTTP ${res.status}${res.type ? ' ' + res.type : ''}, ${contentType || 'içerik türü yok'}` +
+            (res.url && res.url !== AMF_URL ? ', adres: ' + res.url : '');
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+            return new ButunlesikError('SESSION', SESSION_MESSAGE, 'Giriş sayfasına yönlendirildi (' + where + ')');
+        }
+        let body = '';
+        try { body = await res.text(); } catch { /* gövde okunamadı */ }
+        const summary = body ? htmlSummary(body) : '';
+        const detail = where + (summary ? ' — ' + summary : '');
+        if (/j_security_check|j_username|j_password/i.test(body)) {
+            return new ButunlesikError('SESSION', SESSION_MESSAGE, 'Giriş sayfası döndü (' + detail + ')');
+        }
+        if (/request(ed)? (url )?(was )?rejected|support id|güvenlik|web application firewall|access denied/i.test(body)) {
+            return new ButunlesikError('BLOCKED', BLOCKED_MESSAGE, detail);
+        }
+        if (res.status === 401) return new ButunlesikError('SESSION', SESSION_MESSAGE, detail);
+        if (res.status === 403) return new ButunlesikError('BLOCKED', BLOCKED_MESSAGE, detail);
+        return new ButunlesikError('HTTP', 'Bütünleşik sistem beklenmeyen bir yanıt döndürdü (HTTP ' + res.status + ').', detail);
+    }
 
     function uuid() {
         const hex = [];
@@ -65,27 +97,33 @@
                 throw new ButunlesikError('NETWORK', 'Bütünleşik sisteme ulaşılamadı: ' + e.message);
             }
 
-            const type = (res.headers.get('content-type') || '').toLowerCase();
-            if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 403 ||
-                (res.status >= 300 && res.status < 400) || type.indexOf('text/html') !== -1) {
-                throw new ButunlesikError('SESSION', SESSION_MESSAGE);
-            }
-            if (!res.ok) {
-                throw new ButunlesikError('HTTP', 'Bütünleşik sistem hata döndürdü (HTTP ' + res.status + ').');
+            const contentType = (res.headers.get('content-type') || '').toLowerCase();
+            if (!res.ok || contentType.indexOf('amf') === -1) {
+                throw await classifyBadResponse(res, contentType);
             }
 
             const bytes = new Uint8Array(await res.arrayBuffer());
-            const messages = decodeResponse(bytes);
+            let messages;
+            try {
+                messages = decodeResponse(bytes);
+            } catch (e) {
+                throw new ButunlesikError('PROTOCOL', 'Bütünleşik yanıtı çözülemedi.', e.message + ' (' + bytes.length + ' bayt)');
+            }
             const msg = messages.find(m => m.target.indexOf(responseUri + '/') === 0) || messages[0];
             if (!msg) throw new ButunlesikError('PROTOCOL', 'Bütünleşik sistemden boş yanıt geldi.');
 
             if (/\/onStatus$/.test(msg.target)) {
                 const err = msg.body || {};
-                const text = [err.faultString, err.faultDetail, err.faultCode].filter(Boolean).join(' ');
-                if (/session|oturum|login|authenticat|credential|not ?valid|FlexClient/i.test(text)) {
-                    throw new ButunlesikError('SESSION', SESSION_MESSAGE);
+                const detail = [err.faultCode, err.faultString, err.faultDetail].filter(Boolean).join(' | ');
+                const code = String(err.faultCode || '');
+                if (/Authentication|Security|NotLoggedIn|Credentials/i.test(code) ||
+                    /oturum (açık değil|sonlan|süresi)|giriş yap|not (logged|authenticated)|authentication/i.test(err.faultString || '')) {
+                    throw new ButunlesikError('SESSION', SESSION_MESSAGE, detail);
                 }
-                throw new ButunlesikError('FAULT', 'Bütünleşik sistem hatası: ' + (err.faultString || 'bilinmeyen hata'));
+                if (/DuplicateSession|UnknownFlexClient|FlexClient/i.test(detail)) {
+                    throw new ButunlesikError('CLIENT', 'Bütünleşik bağlantısı yenilenmeli.', detail);
+                }
+                throw new ButunlesikError('FAULT', 'Bütünleşik sistem hatası: ' + (err.faultString || 'bilinmeyen hata'), detail);
             }
             return msg.body;
         }
@@ -126,7 +164,7 @@
                 return ack ? ack.body : null;
             } catch (e) {
                 // DSId geçersizleşmiş olabilir: bir kez yeniden bağlanıp dene.
-                if (e.code === 'SESSION' && this.dsId) {
+                if ((e.code === 'CLIENT' || e.code === 'SESSION') && this.dsId) {
                     this.dsId = null;
                     await this.ensureClient();
                     const ack = await this.post(make());
@@ -134,6 +172,12 @@
                 }
                 throw e;
             }
+        }
+
+        /** Tanılama için: yeni bir istemci kimliği (DSId) almayı dener. */
+        async ping() {
+            this.dsId = null;
+            return this.ensureClient();
         }
 
         /** Oturumu doğrular, giriş yapan personelin adını döndürür. */
@@ -156,7 +200,7 @@
                 try {
                     return await fn();
                 } catch (e) {
-                    if (e.code === 'SESSION' || e.code === 'NETWORK') throw e;
+                    if (['SESSION', 'NETWORK', 'BLOCKED', 'CLIENT'].indexOf(e.code) !== -1) throw e;
                     warnings.push(label + ': ' + e.message);
                     return null;
                 }

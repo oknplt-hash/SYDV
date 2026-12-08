@@ -17,16 +17,30 @@ const state = {
     butunlesik: 'unknown',   // unknown | ok | session | error
     butunlesikUser: null,
     butunlesikError: '',
+    butunlesikDetail: '',
+    lastTransport: '',
+    hostPermission: true,    // SYDV adresine erişim izni (yoksa CORS'a takılabilir)
     lastJob: null,           // { fileNo, ok, message, at }
     loopRunning: false,
     loopGeneration: 0
 };
 
-// Her istekten önce çerezleri tazele: sunucu oturum çerezini yenileyebilir.
+// İstekler mümkünse açık Bütünleşik sekmesinin içinden gönderilir (sistemin
+// kendi isteği gibi görünür). Sekme yoksa ya da ulaşılamazsa arka plandan.
 const client = new ButunlesikClient({
     fetch: async (url, opts) => {
-        await refreshCookies();
-        return fetch(url, opts);
+        const tab = await findButunlesikTab();
+        if (tab) {
+            try {
+                const res = await tabFetch(tab, url, opts);
+                state.lastTransport = 'sekme';
+                return res;
+            } catch (e) {
+                console.warn('Sekme üzerinden gönderilemedi, arka plandan denenecek:', e.message);
+            }
+        }
+        state.lastTransport = 'arka plan';
+        return backgroundFetch(url, opts);
     }
 });
 
@@ -66,6 +80,9 @@ function updateBadge() {
     } else if (state.butunlesik === 'session') {
         text = '!'; color = '#d97706';
         title += '\nBütünleşik oturumu kapalı';
+    } else if (state.butunlesik === 'error') {
+        text = '!'; color = '#dc2626';
+        title += '\nBütünleşik hatası: ' + state.butunlesikError;
     } else if (state.butunlesik === 'ok') {
         text = '✓'; color = '#16a34a';
         title += '\nHazır' + (state.butunlesikUser ? ' (' + state.butunlesikUser + ')' : '');
@@ -88,6 +105,9 @@ function publicState() {
         butunlesik: state.butunlesik,
         butunlesikUser: state.butunlesikUser,
         butunlesikError: state.butunlesikError,
+        butunlesikDetail: state.butunlesikDetail,
+        lastTransport: state.lastTransport,
+        hostPermission: state.hostPermission,
         lastJob: state.lastJob
     };
 }
@@ -123,6 +143,81 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     ['blocking', 'requestHeaders', 'extraHeaders']
 );
 
+// ------------------------------------------------------ İstek gönderme yolları
+
+const BUTUNLESIK_TAB_PATTERN = 'https://butunlesik.aile.gov.tr/*';
+
+function findButunlesikTabs() {
+    return new Promise(resolve => chrome.tabs.query({ url: BUTUNLESIK_TAB_PATTERN }, tabs => {
+        void chrome.runtime.lastError;
+        resolve((tabs || []).filter(t => !t.discarded && /^https:\/\/butunlesik\.aile\.gov\.tr\/VO\//i.test(t.url || '')));
+    }));
+}
+
+async function findButunlesikTab() {
+    const tabs = await findButunlesikTabs();
+    return tabs.find(t => t.active) || tabs[0] || null;
+}
+
+function injectTransport(tabId) {
+    return new Promise((resolve, reject) =>
+        chrome.tabs.executeScript(tabId, { file: 'lib/page-transport.js' }, () => {
+            const err = chrome.runtime.lastError;
+            if (err) reject(new Error(err.message)); else resolve();
+        }));
+}
+
+function sendToTab(tabId, msg) {
+    return new Promise((resolve, reject) =>
+        chrome.tabs.sendMessage(tabId, msg, resp => {
+            const err = chrome.runtime.lastError;
+            if (err) reject(new Error(err.message));
+            else if (!resp) reject(new Error('Sekmeden yanıt gelmedi.'));
+            else resolve(resp);
+        }));
+}
+
+function toBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+}
+
+function fromBase64(b64) {
+    const bin = atob(b64 || '');
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+
+/** Sekmeden gelen yanıtı fetch Response arayüzüne benzetir. */
+function responseLike(r) {
+    const bytes = fromBase64(r.body);
+    return {
+        status: r.status,
+        type: r.type,
+        url: r.url,
+        ok: r.status >= 200 && r.status < 300,
+        headers: { get: name => (String(name).toLowerCase() === 'content-type' ? r.contentType : null) },
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length),
+        text: async () => new TextDecoder('utf-8').decode(bytes)
+    };
+}
+
+async function tabFetch(tab, url, opts) {
+    await injectTransport(tab.id);
+    const resp = await sendToTab(tab.id, { type: 'sydvAmfRequest', url, body: toBase64(opts.body) });
+    if (!resp.ok) throw new Error(resp.error || 'Sekmeden istek gönderilemedi.');
+    return responseLike(resp);
+}
+
+async function backgroundFetch(url, opts) {
+    await refreshCookies();
+    return fetch(url, opts);
+}
+
 // ----------------------------------------------------------- Bütünleşik işleri
 
 function markButunlesikError(e) {
@@ -130,18 +225,22 @@ function markButunlesikError(e) {
         state.butunlesik = 'session';
         state.butunlesikUser = null;
         client.dsId = null;
-    } else if (e.code === 'NETWORK') {
+    } else if (e.code === 'INPUT' || e.code === 'NOT_FOUND') {
+        return; // hane bulunamadı vb.: oturum durumunu değiştirmez
+    } else {
         state.butunlesik = 'error';
+        client.dsId = null;
     }
     state.butunlesikError = e.message;
+    state.butunlesikDetail = e.detail ? String(e.detail) : '';
     updateBadge();
 }
 
 async function checkButunlesik() {
     try {
-        const count = await refreshCookies();
-        if (!count) {
-            const e = new Error('Bu tarayıcıda Bütünleşik sisteme ait oturum çerezi yok. Lütfen Bütünleşik sisteme giriş yapın.');
+        const tab = await findButunlesikTab();
+        if (!tab && !(await refreshCookies())) {
+            const e = new Error('Bu tarayıcıda Bütünleşik oturumu bulunamadı. Lütfen Bütünleşik sisteme giriş yapın.');
             e.code = 'SESSION';
             throw e;
         }
@@ -149,12 +248,52 @@ async function checkButunlesik() {
         state.butunlesik = 'ok';
         state.butunlesikUser = [who.name, who.foundation ? '(' + who.foundation + ' SYDV)' : ''].filter(Boolean).join(' ') || 'oturum açık';
         state.butunlesikError = '';
+        state.butunlesikDetail = '';
         updateBadge();
         return true;
     } catch (e) {
         markButunlesikError(e);
         return false;
     }
+}
+
+/** Sorunu bulmak için her iki gönderim yolunu ayrı ayrı dener; rapor metni döner. */
+async function diagnose() {
+    const lines = [];
+    const add = s => lines.push(s);
+    add('SYDV Bütünleşik Köprüsü v' + VERSION + ' — ' + new Date().toLocaleString('tr-TR'));
+    add('Tarayıcı: ' + navigator.userAgent);
+    add('SYDV: ' + (state.config ? state.config.sydvUrl + ' (' + state.sydv + ')' : 'bağlı değil'));
+
+    const amfCookies = await new Promise(r => chrome.cookies.getAll({ url: AMF_URL }, c => r(c || [])));
+    add('AMF adresi için çerezler: ' + (amfCookies.length
+        ? amfCookies.map(c => c.name + '[' + c.path + (c.sameSite ? ',' + c.sameSite : '') + ']').join(', ')
+        : 'YOK'));
+    const allCookies = await new Promise(r => chrome.cookies.getAll({ domain: 'butunlesik.aile.gov.tr' }, c => r(c || [])));
+    add('Alan adındaki tüm çerezler: ' + (allCookies.map(c => c.name + '[' + c.path + ']').join(', ') || 'YOK'));
+
+    const tabs = await findButunlesikTabs();
+    add('Açık Bütünleşik sekmesi: ' + (tabs.length ? tabs.map(t => (t.url || '').replace(/^https:\/\/[^/]+/, '')).join(', ') : 'YOK'));
+
+    const modes = [['sekme', tabs[0]], ['arka plan', null]];
+    for (const [label, tab] of modes) {
+        if (label === 'sekme' && !tab) { add('[sekme] atlandı: açık Bütünleşik sekmesi yok'); continue; }
+        const c = new ButunlesikClient({ fetch: tab ? (u, o) => tabFetch(tab, u, o) : backgroundFetch });
+        try {
+            await c.ping();
+            add('[' + label + '] bağlantı: OK');
+        } catch (e) {
+            add('[' + label + '] bağlantı HATASI: ' + (e.code || '') + ' ' + e.message + (e.detail ? '\n    ayrıntı: ' + e.detail : ''));
+            continue;
+        }
+        try {
+            const who = await c.whoAmI();
+            add('[' + label + '] oturum: OK (' + (who.name || '?') + ')');
+        } catch (e) {
+            add('[' + label + '] oturum HATASI: ' + (e.code || '') + ' ' + e.message + (e.detail ? '\n    ayrıntı: ' + e.detail : ''));
+        }
+    }
+    return lines.join('\n');
 }
 
 async function runFetch(fileNo) {
@@ -172,17 +311,51 @@ async function runFetch(fileNo) {
     }
 }
 
+// ----------------------------------------------------- SYDV erişim izni
+//
+// Eklentiye SYDV adresi için izin verilirse istekler CORS denetimine
+// takılmaz (ön kontrol isteği gönderilmez). İzin, açılır pencere izin
+// penceresinde kapanabildiği için ayrı bir sekmede istenir.
+
+function originOf(url) {
+    try { return new URL(url).origin; } catch { return ''; }
+}
+
+async function refreshHostPermission() {
+    const origin = state.config ? originOf(state.config.sydvUrl) : '';
+    if (!origin) { state.hostPermission = true; return true; }
+    state.hostPermission = await new Promise(resolve =>
+        chrome.permissions.contains({ origins: [origin + '/*'] }, ok => resolve(!!ok)));
+    return state.hostPermission;
+}
+
+function openGrantPage() {
+    const origin = state.config ? originOf(state.config.sydvUrl) : '';
+    if (!origin) return;
+    chrome.tabs.create({ url: chrome.runtime.getURL('grant.html') + '?origin=' + encodeURIComponent(origin) });
+}
+
+if (chrome.permissions.onAdded) chrome.permissions.onAdded.addListener(() => refreshHostPermission());
+if (chrome.permissions.onRemoved) chrome.permissions.onRemoved.addListener(() => refreshHostPermission());
+
 // --------------------------------------------------------------- SYDV yoklama
 
 async function sydvRequest(path, body) {
-    const res = await fetch(state.config.sydvUrl + '/api' + path, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + state.config.agentToken
-        },
-        body: JSON.stringify(body)
-    });
+    let res;
+    try {
+        res = await fetch(state.config.sydvUrl + '/api' + path, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + state.config.agentToken
+            },
+            body: JSON.stringify(body)
+        });
+    } catch (e) {
+        throw new Error(state.hostPermission
+            ? 'SYDV sunucusuna ulaşılamadı (' + e.message + ').'
+            : 'SYDV sunucusuna ulaşılamadı. Eklentiye SYDV erişim izni verin.');
+    }
     let data = null;
     try { data = await res.json(); } catch { /* boş yanıt */ }
     if (res.status === 401) {
@@ -211,6 +384,7 @@ async function pollLoop(generation) {
     let backoff = 2000;
     let lastSessionCheck = 0;
     let firstPoll = true;
+    let failures = 0;
     try {
         while (generation === state.loopGeneration && state.config && state.config.agentToken) {
             // Bütünleşik oturumunu birkaç dakikada bir doğrula (rozet ve SYDV'deki durum için).
@@ -232,6 +406,7 @@ async function pollLoop(generation) {
                 state.sydvError = '';
                 updateBadge();
                 backoff = 2000;
+                failures = 0;
                 if (data && data.job) await handleJob(data.job);
             } catch (e) {
                 if (generation !== state.loopGeneration) break; // çıkış yapıldı
@@ -240,6 +415,14 @@ async function pollLoop(generation) {
                     state.sydvError = e.message;
                     updateBadge();
                     break; // kullanıcı yeniden giriş yapana kadar dur
+                }
+                // Tek seferlik kesintiler (ağ, sunucu zaman aşımı) durumu bozmasın:
+                // hemen bir kez daha dene, üst üste hata olursa göster ve bekle.
+                failures++;
+                console.warn('SYDV yoklaması başarısız (' + failures + '):', e.message);
+                if (failures === 1 && state.sydv === 'connected') {
+                    await sleep(1000);
+                    continue;
                 }
                 state.sydv = 'error';
                 state.sydvError = e.message;
@@ -265,7 +448,19 @@ function startLoop() {
 
 // ------------------------------------------------------------ Açılır pencere
 
+// SYDV giriş ekranı listede "Okan POLAT" gösterir ama kullanıcı adı
+// "okanpolat" biçimindedir: görünen ad yazılırsa kullanıcı adına çevir.
+function normalizeUsername(name) {
+    const map = { 'ç': 'c', 'ğ': 'g', 'ı': 'i', 'ö': 'o', 'ş': 's', 'ü': 'u', 'â': 'a', 'î': 'i', 'û': 'u' };
+    return String(name || '')
+        .trim()
+        .toLocaleLowerCase('tr-TR')
+        .replace(/[çğıöşüâîû]/g, ch => map[ch])
+        .replace(/\s+/g, '');
+}
+
 async function login({ sydvUrl, username, password }) {
+    username = normalizeUsername(username);
     const base = normalizeUrl(sydvUrl);
     if (!base) throw new Error('SYDV adresini girin.');
     const loginRes = await fetch(base + '/api/auth/login', {
@@ -298,6 +493,7 @@ async function login({ sydvUrl, username, password }) {
     updateBadge();
     startLoop();
     checkButunlesik();
+    if (!(await refreshHostPermission())) openGrantPage();
 }
 
 async function logout() {
@@ -322,6 +518,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'logout': reply(logout()); return true;
         case 'checkButunlesik': reply(checkButunlesik()); return true;
         case 'testFetch': reply(runFetch(msg.fileNo)); return true;
+        case 'diagnose': reply(diagnose()); return true;
+        case 'grantPermission': openGrantPage(); sendResponse({ ok: true, state: publicState() }); return false;
         case 'openButunlesik': chrome.tabs.create({ url: BASE_URL + '/' }); sendResponse({ ok: true }); return false;
         default: return false;
     }
@@ -338,6 +536,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (cfg.sydvUrl && cfg.agentToken) {
         state.config = cfg;
         state.sydv = 'connecting';
+        await refreshHostPermission();
         startLoop();
     }
     updateBadge();

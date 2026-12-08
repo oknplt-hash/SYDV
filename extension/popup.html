@@ -18,9 +18,15 @@
             <span id="butunlesikStatus" class="pill">…</span>
         </div>
         <p id="butunlesikDetail" class="muted"></p>
+        <p id="butunlesikTech" class="muted small tech" hidden></p>
         <div class="actions">
             <button id="checkButunlesik" type="button" class="secondary">Kontrol et</button>
             <button id="openButunlesik" type="button" class="secondary">Bütünleşik'i aç</button>
+            <button id="diagnose" type="button" class="secondary">Tanılama raporu</button>
+        </div>
+        <div id="diagBox" hidden>
+            <pre id="diagResult"></pre>
+            <button id="copyDiag" type="button" class="secondary">Raporu kopyala</button>
         </div>
     </section>
 
@@ -33,10 +39,10 @@
 
         <form id="loginForm" hidden>
             <label>SYDV adresi
-                <input id="sydvUrl" type="text" placeholder="https://sydv-ornek.vercel.app" autocomplete="url" required>
+                <input id="sydvUrl" type="text" placeholder="https://www.ssydv.online" autocomplete="url" required>
             </label>
             <label>Kullanıcı adı
-                <input id="username" type="text" autocomplete="username" required>
+                <input id="username" type="text" placeholder="ör. okanpolat" autocomplete="username" required>
             </label>
             <label>Şifre
                 <input id="password" type="password" autocomplete="current-password" required>
@@ -45,6 +51,10 @@
             <button type="submit">Bağlan</button>
         </form>
 
+        <div id="permissionBox" hidden>
+            <p class="muted small">Eklentinin SYDV adresine erişim izni yok; ara ara "CORS" hatası görülebilir.</p>
+            <button id="grantPermission" type="button">SYDV erişim izni ver</button>
+        </div>
         <div id="connectedBox" class="actions" hidden>
             <button id="logout" type="button" class="secondary">Bağlantıyı kes</button>
         </div>
