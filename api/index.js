@@ -163,26 +163,75 @@ const upload = multer({ storage });
 // Auth Middleware
 const SECRET_KEY = process.env.SECRET_KEY || 'dev-secret-key';
 
-// Kullanıcı tablosunda rol sütununu garanti eder; hiç yönetici yoksa
+// Kullanıcı tablosunda rol sütununu sağlamaya çalışır; hiç yönetici yoksa
 // ADMIN_USERNAME (varsayılan: okanpolat) hesabını yönetici yapar.
+// Bu adım ASLA girişi engellememelidir: veritabanı kullanıcısının tabloyu
+// değiştirme yetkisi yoksa hata loglanır ve sistem çalışmaya devam eder.
 const DEFAULT_ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'okanpolat';
+const usersSchema = { hasRole: false, checkedAt: 0 };
 let usersSchemaPromise = null;
+
+async function prepareUsersSchema() {
+    const client = await pool.connect();
+    try {
+        await client.query(`SET lock_timeout = '3s'`);
+        await client.query(`SET statement_timeout = '8s'`);
+        const cols = await client.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = 'users'`
+        );
+        const names = new Set(cols.rows.map(r => r.column_name));
+        if (!names.has('role')) {
+            try {
+                await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'user'`);
+                names.add('role');
+            } catch (err) {
+                console.error('users.role sütunu eklenemedi:', err.message);
+            }
+        }
+        if (!names.has('created_at')) {
+            try {
+                await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`);
+            } catch (err) {
+                console.error('users.created_at sütunu eklenemedi:', err.message);
+            }
+        }
+        usersSchema.hasRole = names.has('role');
+        if (usersSchema.hasRole) {
+            try {
+                await client.query(
+                    `UPDATE users SET role = 'admin'
+                     WHERE username = $1 AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')`,
+                    [DEFAULT_ADMIN_USERNAME]
+                );
+            } catch (err) {
+                console.error('Varsayılan yönetici atanamadı:', err.message);
+            }
+        }
+    } finally {
+        client.release();
+    }
+}
+
 function ensureUsersSchema() {
-    if (!usersSchemaPromise) {
-        usersSchemaPromise = (async () => {
-            await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'user'`);
-            await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`);
-            await pool.query(
-                `UPDATE users SET role = 'admin'
-                 WHERE username = $1 AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')`,
-                [DEFAULT_ADMIN_USERNAME]
-            );
-        })().catch((err) => {
-            usersSchemaPromise = null;
-            throw err;
+    // Başarısız olursa en fazla dakikada bir yeniden dener.
+    if (!usersSchemaPromise || (!usersSchema.hasRole && Date.now() - usersSchema.checkedAt > 60000)) {
+        usersSchema.checkedAt = Date.now();
+        usersSchemaPromise = prepareUsersSchema().catch((err) => {
+            console.error('Kullanıcı tablosu hazırlanamadı:', err.message);
         });
     }
     return usersSchemaPromise;
+}
+
+// Rol sütunu yoksa (eklenemediyse) ADMIN_USERNAME yönetici sayılır.
+function roleOf(row) {
+    if (row.role) return row.role;
+    return row.username === DEFAULT_ADMIN_USERNAME ? 'admin' : 'user';
+}
+
+function publicUser(row) {
+    return { id: row.id, username: row.username, full_name: row.full_name, role: roleOf(row), created_at: row.created_at };
 }
 
 // Token'ı doğrular ve kullanıcıyı veritabanından okur: silinen kullanıcı
@@ -197,11 +246,12 @@ const authenticateToken = (req, res, next) => {
         if (err) return res.status(403).json({ error: 'Token geçersiz' });
         try {
             await ensureUsersSchema();
-            const r = await pool.query('SELECT id, username, full_name, role FROM users WHERE id = $1', [payload.id]);
+            const r = await pool.query('SELECT * FROM users WHERE id = $1', [payload.id]);
             if (r.rows.length === 0) {
                 return res.status(401).json({ error: 'Kullanıcı hesabı bulunamadı' });
             }
-            req.user = r.rows[0];
+            const u = publicUser(r.rows[0]);
+            req.user = { id: u.id, username: u.username, full_name: u.full_name, role: u.role };
             next();
         } catch (error) {
             console.error('Auth lookup error:', error);
@@ -234,7 +284,7 @@ app.post('/api/auth/login', async (req, res) => {
         }
 
         const token = jwt.sign(
-            { id: user.id, username: user.username, full_name: user.full_name, role: user.role || 'user' },
+            { id: user.id, username: user.username, full_name: user.full_name, role: roleOf(user) },
             SECRET_KEY,
             { expiresIn: '24h' }
         );
@@ -245,7 +295,7 @@ app.post('/api/auth/login', async (req, res) => {
                 id: user.id,
                 username: user.username,
                 full_name: user.full_name,
-                role: user.role || 'user'
+                role: roleOf(user)
             }
         });
     } catch (error) {
@@ -322,20 +372,19 @@ function validateNewPassword(pw) {
     return null;
 }
 
+const ROLE_UNAVAILABLE = 'Yetki bilgisi veritabanında saklanamıyor (users tablosunda role sütunu yok). Veritabanı yöneticisinin bu sütunu eklemesi gerekir.';
+
 async function countOtherAdmins(excludeId) {
-    const r = await pool.query(`SELECT COUNT(*)::int AS n FROM users WHERE role = 'admin' AND id <> $1`, [excludeId]);
-    return r.rows[0].n;
+    const r = await pool.query('SELECT * FROM users WHERE id <> $1', [excludeId]);
+    return r.rows.filter(row => roleOf(row) === 'admin').length;
 }
 
 app.use('/api/admin', authenticateToken, requireAdmin);
 
 app.get('/api/admin/users', async (req, res) => {
     try {
-        const r = await pool.query(
-            `SELECT id, username, full_name, COALESCE(role, 'user') AS role, created_at
-             FROM users ORDER BY full_name NULLS LAST, username`
-        );
-        res.json({ users: r.rows });
+        const r = await pool.query('SELECT * FROM users ORDER BY full_name NULLS LAST, username');
+        res.json({ users: r.rows.map(publicUser) });
     } catch (error) {
         console.error('Admin list users error:', error);
         res.status(500).json({ error: 'Kullanıcılar alınamadı' });
@@ -359,12 +408,19 @@ app.post('/api/admin/users', async (req, res) => {
 
     try {
         const hashed = await bcrypt.hash(password, 10);
-        const r = await pool.query(
-            `INSERT INTO users (username, password, full_name, role) VALUES ($1, $2, $3, $4)
-             RETURNING id, username, full_name, role, created_at`,
-            [username, hashed, fullName, role]
-        );
-        res.status(201).json({ user: r.rows[0] });
+        if (role === 'admin' && !usersSchema.hasRole) {
+            return res.status(400).json({ error: ROLE_UNAVAILABLE });
+        }
+        const r = usersSchema.hasRole
+            ? await pool.query(
+                'INSERT INTO users (username, password, full_name, role) VALUES ($1, $2, $3, $4) RETURNING *',
+                [username, hashed, fullName, role]
+            )
+            : await pool.query(
+                'INSERT INTO users (username, password, full_name) VALUES ($1, $2, $3) RETURNING *',
+                [username, hashed, fullName]
+            );
+        res.status(201).json({ user: publicUser(r.rows[0]) });
     } catch (error) {
         if (error.code === '23505') {
             return res.status(409).json({ error: 'Bu kullanıcı adı zaten kullanılıyor' });
@@ -388,9 +444,12 @@ app.put('/api/admin/users/:id', async (req, res) => {
     }
 
     try {
-        const existing = await pool.query('SELECT id, role FROM users WHERE id = $1', [id]);
+        if (role !== undefined && !usersSchema.hasRole) {
+            return res.status(400).json({ error: ROLE_UNAVAILABLE });
+        }
+        const existing = await pool.query('SELECT * FROM users WHERE id = $1', [id]);
         if (existing.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
-        if (role === 'user' && existing.rows[0].role === 'admin') {
+        if (role === 'user' && roleOf(existing.rows[0]) === 'admin') {
             if (id === req.user.id) {
                 return res.status(400).json({ error: 'Kendi yönetici yetkinizi kaldıramazsınız' });
             }
@@ -398,12 +457,16 @@ app.put('/api/admin/users/:id', async (req, res) => {
                 return res.status(400).json({ error: 'Sistemde en az bir yönetici kalmalıdır' });
             }
         }
-        const r = await pool.query(
-            `UPDATE users SET full_name = COALESCE($1, full_name), role = COALESCE($2, role)
-             WHERE id = $3 RETURNING id, username, full_name, role, created_at`,
-            [fullName ?? null, role ?? null, id]
-        );
-        res.json({ user: r.rows[0] });
+        const r = role !== undefined
+            ? await pool.query(
+                'UPDATE users SET full_name = COALESCE($1, full_name), role = $2 WHERE id = $3 RETURNING *',
+                [fullName ?? null, role, id]
+            )
+            : await pool.query(
+                'UPDATE users SET full_name = COALESCE($1, full_name) WHERE id = $2 RETURNING *',
+                [fullName ?? null, id]
+            );
+        res.json({ user: publicUser(r.rows[0]) });
     } catch (error) {
         console.error('Admin update user error:', error);
         res.status(500).json({ error: 'Kullanıcı güncellenemedi' });
@@ -433,9 +496,9 @@ app.delete('/api/admin/users/:id', async (req, res) => {
     if (id === req.user.id) return res.status(400).json({ error: 'Kendi hesabınızı silemezsiniz' });
 
     try {
-        const existing = await pool.query('SELECT id, role FROM users WHERE id = $1', [id]);
+        const existing = await pool.query('SELECT * FROM users WHERE id = $1', [id]);
         if (existing.rows.length === 0) return res.status(404).json({ error: 'Kullanıcı bulunamadı' });
-        if (existing.rows[0].role === 'admin' && await countOtherAdmins(id) === 0) {
+        if (roleOf(existing.rows[0]) === 'admin' && await countOtherAdmins(id) === 0) {
             return res.status(400).json({ error: 'Sistemde en az bir yönetici kalmalıdır' });
         }
         await pool.query('DELETE FROM users WHERE id = $1', [id]);
