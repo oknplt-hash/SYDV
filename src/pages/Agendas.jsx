@@ -1,13 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import api from '../api';
 
 import { useNavigate } from 'react-router-dom';
-import { Plus, Calendar, FileText, ChevronRight, Presentation, Edit3 } from 'lucide-react';
+import { Plus, Calendar, FileText, Presentation, Edit3, Trash2, CheckCircle2 } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 export function Agendas() {
     const [agendas, setAgendas] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [toDelete, setToDelete] = useState(null);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
+    const [notice, setNotice] = useState('');
     const navigate = useNavigate();
+
+    const askDelete = (agenda) => {
+        setDeleteError('');
+        setToDelete(agenda);
+    };
+
+    const cancelDelete = useCallback(() => {
+        setToDelete(null);
+        setDeleteError('');
+    }, []);
+
+    const confirmDelete = async () => {
+        if (!toDelete) return;
+        setDeleting(true);
+        setDeleteError('');
+        try {
+            await api.delete(`/agenda/${toDelete.id}`);
+            setAgendas(list => list.filter(a => a.id !== toDelete.id));
+            setNotice(`"${toDelete.title}" gündemi silindi.`);
+            setTimeout(() => setNotice(''), 4000);
+            setToDelete(null);
+        } catch (error) {
+            setDeleteError(error.response?.data?.error || 'Gündem silinemedi. Lütfen tekrar deneyin.');
+        } finally {
+            setDeleting(false);
+        }
+    };
 
     useEffect(() => {
         const fetchAgendas = async () => {
@@ -52,6 +84,12 @@ export function Agendas() {
                     <span>Yeni Gündem</span>
                 </button>
             </div>
+
+            {notice && (
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-700" role="status">
+                    <CheckCircle2 size={16} /> {notice}
+                </div>
+            )}
 
             {/* Agendas List */}
             {loading ? (
@@ -110,7 +148,7 @@ export function Agendas() {
                                             </span>
                                         </td>
                                         <td className="p-6 text-right">
-                                            <div className="flex items-center justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                                            <div className="flex items-center justify-end gap-2">
                                                 <button
                                                     onClick={() => navigate(`/agenda/${agenda.id}/presentation`)}
                                                     className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 shadow-md shadow-indigo-200 transition-all"
@@ -127,8 +165,16 @@ export function Agendas() {
                                                 <button
                                                     onClick={() => navigate(`/agenda/${agenda.id}/edit`)}
                                                     className="p-1.5 border border-slate-200 bg-slate-50 text-slate-600 rounded-lg hover:border-slate-300 transition-all"
+                                                    title="Düzenle"
                                                 >
                                                     <Edit3 size={16} />
+                                                </button>
+                                                <button
+                                                    onClick={() => askDelete(agenda)}
+                                                    className="p-1.5 border border-rose-100 bg-rose-50 text-rose-600 rounded-lg hover:bg-rose-100 transition-all"
+                                                    title="Sil"
+                                                >
+                                                    <Trash2 size={16} />
                                                 </button>
                                             </div>
                                         </td>
@@ -171,8 +217,16 @@ export function Agendas() {
                                     <button
                                         onClick={() => window.open(`/api/agenda/${agenda.id}/report.xlsx`, '_blank')}
                                         className="w-12 h-12 flex items-center justify-center border border-emerald-50 bg-emerald-50 text-emerald-600 rounded-xl transition-all"
+                                        title="Excel Raporu"
                                     >
                                         <FileText size={18} />
+                                    </button>
+                                    <button
+                                        onClick={() => askDelete(agenda)}
+                                        className="w-12 h-12 flex items-center justify-center border border-rose-100 bg-rose-50 text-rose-600 rounded-xl transition-all"
+                                        title="Sil"
+                                    >
+                                        <Trash2 size={18} />
                                     </button>
                                 </div>
                             </div>
@@ -180,6 +234,23 @@ export function Agendas() {
                     </div>
                 </div>
             )}
+
+            <ConfirmDialog
+                open={!!toDelete}
+                title="Gündem silinsin mi?"
+                message={toDelete && (
+                    <>
+                        <strong className="text-slate-900">{toDelete.title}</strong> gündemi ve içindeki{' '}
+                        <strong className="text-slate-900">{toDelete.item_count} madde</strong> kalıcı olarak silinecek.
+                        Hane kayıtları silinmez. Bu işlem geri alınamaz.
+                    </>
+                )}
+                confirmLabel="Gündemi Sil"
+                busy={deleting}
+                error={deleteError}
+                onConfirm={confirmDelete}
+                onCancel={cancelDelete}
+            />
         </div>
     );
 }
