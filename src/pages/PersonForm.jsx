@@ -60,19 +60,43 @@ export function PersonForm({ inlineId, onClose }) {
     const [initialLoading, setInitialLoading] = useState(isEditing);
     const [fileNoStatus, setFileNoStatus] = useState({ status: 'idle', person: null });
 
+    const [fetchStatusText, setFetchStatusText] = useState('');
+
+    // Bütünleşik sistemden veri çekme: istek SYDV sunucusunda bir iş olarak
+    // açılır, Bütünleşik oturumu açık olan Chrome'daki SYDV eklentisi işi alıp
+    // sonucu yazar, form da sonucu bekler.
+    const waitForExternalJob = async (jobId) => {
+        const deadline = Date.now() + 60000;
+        while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 1200));
+            const { data: job } = await api.get(`/external/jobs/${jobId}`);
+            if (job.status === 'done') return job.result || {};
+            if (job.status === 'error') throw new Error(job.error || 'Bütünleşik sorgusu başarısız oldu.');
+            setFetchStatusText(job.status === 'processing' ? 'Bütünleşik sistemden alınıyor…' : 'Eklentiye iletildi…');
+        }
+        throw new Error('Bütünleşik sorgusu zaman aşımına uğradı. Eklentinin bağlı olduğundan emin olun.');
+    };
+
     const handleFetchFromSystem = async () => {
-        if (!formData.file_no) {
+        const fileNo = String(formData.file_no || '').trim();
+        if (!fileNo) {
             alert("Lütfen önce bir Dosya No giriniz.");
             return;
         }
-        
+        if (!/^\d+$/.test(fileNo)) {
+            alert("Dosya No yalnızca rakamlardan oluşmalı (Bütünleşik hane numarası).");
+            return;
+        }
+
         setFetchingFromSystem(true);
+        setFetchStatusText('Eklentiye iletiliyor…');
         try {
-            const response = await api.get(`/external/fetch/${formData.file_no}`);
-            const data = response.data;
-            
-            if (data.error) {
-                alert(`Hata: ${data.error}`);
+            const { data: created } = await api.post('/external/jobs', { file_no: fileNo });
+            const data = await waitForExternalJob(created.id);
+
+            const hasAnyData = data.full_name || data.national_id || data.address || data.household_description;
+            if (!hasAnyData) {
+                alert("Bütünleşik sistemden bu hane için bilgi alınamadı.");
                 return;
             }
 
@@ -87,11 +111,11 @@ export function PersonForm({ inlineId, onClose }) {
                 address: (data.address || prev.address) || "",
                 household_description: (data.household_description || prev.household_description) || "",
                 household_size: (data.household_size || prev.household_size) || "",
-                children_count: (data.children_count || prev.children_count) || "",
+                children_count: (data.children_count !== "" && data.children_count != null) ? data.children_count : (prev.children_count ?? ""),
                 household_income: (data.household_income || prev.household_income) || "",
                 per_capita_income: (data.per_capita_income || prev.per_capita_income) || "",
                 social_security: (data.social_security || prev.social_security) || "",
-                central_assistance: (data.central_programs || prev.central_assistance) || []
+                central_assistance: (data.central_programs && data.central_programs.length ? data.central_programs : prev.central_assistance) || []
             }));
 
             // Assistance records update
@@ -103,15 +127,20 @@ export function PersonForm({ inlineId, onClose }) {
                 }));
                 setAssistanceRecords(newRecords);
             }
-            
+
+            if (data.warnings && data.warnings.length > 0) {
+                console.warn('Bütünleşik uyarıları:', data.warnings);
+            }
+
             setFetchSuccess(true);
             setTimeout(() => setFetchSuccess(false), 3000);
         } catch (error) {
             console.error("Error fetching from system:", error);
-            const errorMsg = error.response?.data?.error || "Sistemden veri çekilirken bir hata oluştu. HAR dosyasının güncel olduğundan emin olun.";
+            const errorMsg = error.response?.data?.error || error.message || "Sistemden veri çekilirken bir hata oluştu.";
             alert(errorMsg);
         } finally {
             setFetchingFromSystem(false);
+            setFetchStatusText('');
         }
     };
 
@@ -167,7 +196,7 @@ export function PersonForm({ inlineId, onClose }) {
         const delayDebounceFn = setTimeout(async () => {
             setFileNoStatus({ status: 'checking', person: null });
             try {
-                const response = await axios.get(`/api/persons/check/${formData.file_no}`);
+                const response = await api.get(`/persons/check/${encodeURIComponent(formData.file_no)}`);
                 if (response.data.exists) {
                     setFileNoStatus({ status: 'exists', person: response.data.person });
                 } else {
@@ -364,6 +393,11 @@ export function PersonForm({ inlineId, onClose }) {
                                 <div className="flex items-center justify-between">
                                     <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Dosya No *</label>
                                     <div className="flex items-center gap-2">
+                                        {fetchingFromSystem && fetchStatusText && (
+                                            <span className="text-[10px] text-muted-foreground font-medium">
+                                                {fetchStatusText}
+                                            </span>
+                                        )}
                                         {fetchSuccess && (
                                             <span className="text-[10px] text-green-600 font-bold animate-in fade-in zoom-in duration-300">
                                                 ✓ Başarıyla çekildi

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8">
+    <title>SYDV Bütünleşik Köprüsü</title>
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <header>
+        <img src="icons/icon32.png" alt="" width="20" height="20">
+        <h1>SYDV Bütünleşik Köprüsü</h1>
+        <span id="version" class="muted"></span>
+    </header>
+
+    <section>
+        <div class="row">
+            <h2>Bütünleşik oturumu</h2>
+            <span id="butunlesikStatus" class="pill">…</span>
+        </div>
+        <p id="butunlesikDetail" class="muted"></p>
+        <div class="actions">
+            <button id="checkButunlesik" type="button" class="secondary">Kontrol et</button>
+            <button id="openButunlesik" type="button" class="secondary">Bütünleşik'i aç</button>
+        </div>
+    </section>
+
+    <section>
+        <div class="row">
+            <h2>SYDV bağlantısı</h2>
+            <span id="sydvStatus" class="pill">…</span>
+        </div>
+        <p id="sydvDetail" class="muted"></p>
+
+        <form id="loginForm" hidden>
+            <label>SYDV adresi
+                <input id="sydvUrl" type="text" placeholder="https://sydv-ornek.vercel.app" autocomplete="url" required>
+            </label>
+            <label>Kullanıcı adı
+                <input id="username" type="text" autocomplete="username" required>
+            </label>
+            <label>Şifre
+                <input id="password" type="password" autocomplete="current-password" required>
+            </label>
+            <p class="muted small">Şifre saklanmaz; yalnızca eklentiye özel bir anahtar alınır.</p>
+            <button type="submit">Bağlan</button>
+        </form>
+
+        <div id="connectedBox" class="actions" hidden>
+            <button id="logout" type="button" class="secondary">Bağlantıyı kes</button>
+        </div>
+    </section>
+
+    <section>
+        <h2>Deneme sorgusu</h2>
+        <form id="testForm" class="inline">
+            <input id="testFileNo" type="text" inputmode="numeric" placeholder="Hane / Dosya No" required>
+            <button type="submit" class="secondary">Sorgula</button>
+        </form>
+        <pre id="testResult" hidden></pre>
+    </section>
+
+    <p id="message" class="message" hidden></p>
+
+    <script src="popup.js"></script>
+</body>
+</html>
