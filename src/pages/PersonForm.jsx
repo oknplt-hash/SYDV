@@ -115,7 +115,11 @@ export function PersonForm({ inlineId, onClose }) {
                 household_income: (data.household_income || prev.household_income) || "",
                 per_capita_income: (data.per_capita_income || prev.per_capita_income) || "",
                 social_security: (data.social_security || prev.social_security) || "",
-                central_assistance: (data.central_programs && data.central_programs.length ? data.central_programs : prev.central_assistance) || []
+                // Merkezi sorgu başarıyla alındıysa sistemdeki liste esas alınır (boş olsa bile),
+                // böylece önceden yanlış işaretlenmiş programlar (ör. E.V.E.K) temizlenir.
+                central_assistance: (data.central_checked || (data.central_programs && data.central_programs.length)
+                    ? (data.central_programs || [])
+                    : prev.central_assistance) || []
             }));
 
             // Assistance records update

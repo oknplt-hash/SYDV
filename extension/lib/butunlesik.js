@@ -243,6 +243,7 @@
                 houseRecord,
                 citizens: Array.isArray(citizens) ? citizens : [],
                 centralSummary: typeof central === 'string' ? central : '',
+                centralOk: typeof central === 'string',
                 sntSummary: typeof snt === 'string' ? snt : '',
                 incomeSummary: typeof income === 'string' ? income : '',
                 aidSummary: typeof aids === 'string' ? aids : ''
@@ -309,22 +310,81 @@
         return String(s).replace(/\./g, '').replace(',', '.');
     }
 
+    /*
+     * Merkezi programlar yalnızca sistemin ürettiği kayıt adlarından tespit
+     * edilir. Anahtarlar program adına özgü olmalı: örn. yalnızca "eşi vefat"
+     * yazmak, hane açıklamasındaki "eşi vefat etmiş" gibi ifadeleri de
+     * yakalayıp E.V.E.K'yı yanlışlıkla işaretliyordu.
+     */
     const CENTRAL_PROGRAMS = [
-        ['Engelli Aylığı', ['engelli aylığı', 'engelli yakını aylığı']],
-        ['Yaşlı Aylığı', ['yaşlı aylığı', '65 yaş aylığı']],
-        ['Elektrik Tüketim Desteği', ['elektrik tüketim']],
-        ['Şartlı Eğitim Sağlık', ['şartlı eğitim', 'şartlı sağlık', 'şartlı gebelik', 'şartlı nakit']],
-        ['Doğalgaz Tüketim Desteği', ['doğalgaz tüketim', 'doğal gaz tüketim']],
-        ['E.V.E.K', ['eşi vefat']]
+        ['Engelli Aylığı', [/engelli (yakını )?aylığı/]],
+        ['Yaşlı Aylığı', [/yaşlı aylığı/, /65 yaş aylığı/]],
+        ['Elektrik Tüketim Desteği', [/elektrik tüketim/]],
+        ['Şartlı Eğitim Sağlık', [/şartlı (eğitim|sağlık|gebelik|nakit)/]],
+        ['Doğalgaz Tüketim Desteği', [/doğal ?gaz tüketim/]],
+        ['E.V.E.K', [/eşi vefat etmiş kadın/, /\be\.?v\.?e\.?k\b/]]
     ];
+
+    // Ödemenin sürmediğini gösteren durumlar: bu kayıtlar programdan yararlanma sayılmaz.
+    const INACTIVE_RE = /redd|fesh|iptal|pasif|sonlan|kesil|durdur|askı|bekle|başvuru aşama|uygun değil|hak (sahibi )?değil|yok\b/;
 
     function trLower(s) {
         return String(s || '').toLocaleLowerCase('tr-TR');
     }
 
+    /**
+     * Özet metnini "Ad(ayrıntı)" biçimindeki kayıtlara böler. Üye başlıkları
+     * ("<b>AD</b> <b>(52</b>- <b>Kendisi)</b>") ve HTML atılır, virgüller
+     * yalnızca parantez dışında ayırıcı kabul edilir.
+     */
+    function splitSummaryItems(text) {
+        const items = [];
+        const lines = String(text || '')
+            .replace(/<b>[^<]*<\/b>\s*<b>\(\d+<\/b>\s*-\s*<b>[^<]*<\/b>/gi, '\n')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<[^>]+>/g, ' ')
+            .split(/\r?\n/);
+        for (const line of lines) {
+            let depth = 0, cur = '';
+            const push = () => {
+                const raw = cur.trim();
+                cur = '';
+                if (!raw) return;
+                const p = raw.indexOf('(');
+                items.push({
+                    name: (p === -1 ? raw : raw.slice(0, p)).trim(),
+                    detail: p === -1 ? '' : raw.slice(p + 1).replace(/\)\s*$/, '').trim()
+                });
+            };
+            for (const ch of line) {
+                if (ch === '(') depth++;
+                else if (ch === ')') depth = Math.max(0, depth - 1);
+                if (ch === ',' && depth === 0) push();
+                else cur += ch;
+            }
+            push();
+        }
+        return items;
+    }
+
+    /**
+     * Merkezi sorgu ve şartlı nakit özetlerindeki kayıtlardan hanenin
+     * yararlandığı merkezi programları bulur. Hane ziyareti açıklaması gibi
+     * serbest metinler bilerek kullanılmaz.
+     */
     function detectCentralPrograms(texts) {
-        const all = trLower(texts.join('\n'));
-        return CENTRAL_PROGRAMS.filter(([, keys]) => keys.some(k => all.indexOf(k) !== -1)).map(([name]) => name);
+        const found = new Set();
+        for (const item of texts.flatMap(splitSummaryItems)) {
+            const name = trLower(item.name);
+            const detail = trLower(item.detail);
+            if (/medeni/.test(name)) continue;
+            if (INACTIVE_RE.test(detail) || INACTIVE_RE.test(name)) continue;
+            const hay = name + ' ' + detail;
+            for (const [program, patterns] of CENTRAL_PROGRAMS) {
+                if (patterns.some(re => re.test(hay))) found.add(program);
+            }
+        }
+        return CENTRAL_PROGRAMS.map(([program]) => program).filter(p => found.has(p));
     }
 
     function socialSecurityFrom(text) {
@@ -464,7 +524,9 @@
             household_income: income.total,
             per_capita_income: income.perCapita,
             social_security: socialSecurityFrom(src.centralSummary),
-            central_programs: detectCentralPrograms([src.centralSummary, src.sntSummary, src.incomeSummary]),
+            central_programs: detectCentralPrograms([src.centralSummary, src.sntSummary]),
+            // Merkezi sorgu alınabildiyse boş liste de geçerli bir sonuçtur.
+            central_checked: Boolean(src.centralOk),
             assistance_records: parseAids(src.aidSummary).slice(0, 3),
             members
         };
@@ -476,6 +538,6 @@
         BASE_URL,
         AMF_URL,
         // Test için dışa açık
-        _internal: { buildPerson, parseMembers, parseAids, parseIncome, socialSecurityFrom, detectCentralPrograms, parseTurkishDate }
+        _internal: { buildPerson, splitSummaryItems, parseMembers, parseAids, parseIncome, socialSecurityFrom, detectCentralPrograms, parseTurkishDate }
     };
 })(typeof self !== 'undefined' ? self : globalThis);
