@@ -64,9 +64,12 @@ function randomId() {
 }
 
 function normalizeUrl(url) {
-    url = String(url || '').trim().replace(/\/+$/, '');
-    if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
-    return url.replace(/\/api$/i, '');
+    url = String(url || '').trim();
+    if (!url) return '';
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    // Adres çubuğundan kopyalanan ".../login", ".../persons/new" gibi yollar
+    // istekleri uygulama sayfasına (HTML) yönlendiriyordu: yalnızca kök adresi kullan.
+    try { return new URL(url).origin; } catch { return url.replace(/\/+$/, '').replace(/\/api$/i, ''); }
 }
 
 function updateBadge() {
@@ -461,15 +464,36 @@ function normalizeUsername(name) {
 
 async function login({ sydvUrl, username, password }) {
     username = normalizeUsername(username);
-    const base = normalizeUrl(sydvUrl);
+    let base = normalizeUrl(sydvUrl);
     if (!base) throw new Error('SYDV adresini girin.');
-    const loginRes = await fetch(base + '/api/auth/login', {
+    const postLogin = url => fetch(url + '/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password })
     });
-    const loginData = await loginRes.json().catch(() => ({}));
-    if (!loginRes.ok || !loginData.token) throw new Error(loginData.error || 'SYDV girişi başarısız.');
+    let loginRes;
+    try {
+        loginRes = await postLogin(base);
+        // Alan adı yönlendirmesi (ör. ssydv.online -> www.ssydv.online) POST'u
+        // GET'e çevirebiliyor: yönlendirilen adresle bir kez daha dene.
+        if (loginRes.redirected) {
+            const target = new URL(loginRes.url).origin;
+            if (target !== base) {
+                base = target;
+                loginRes = await postLogin(base);
+            }
+        }
+    } catch (e) {
+        throw new Error('SYDV sunucusuna ulaşılamadı (' + base + '): ' + e.message);
+    }
+    const loginData = await loginRes.json().catch(() => null);
+    if (!loginData) {
+        throw new Error('SYDV girişi başarısız: ' + base + ' adresi SYDV sunucusu gibi yanıt vermedi (HTTP ' +
+            loginRes.status + '). SYDV adresini yalnızca kök adres olarak yazın, ör. https://ssydv.vercel.app');
+    }
+    if (!loginRes.ok || !loginData.token) {
+        throw new Error(loginData.error || ('SYDV girişi başarısız (HTTP ' + loginRes.status + ').'));
+    }
 
     const tokenRes = await fetch(base + '/api/external/agent-token', {
         method: 'POST',
