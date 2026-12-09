@@ -1377,6 +1377,7 @@ app.delete('/api/agenda_item/:id', async (req, res) => {
 });
 
 // Presentation API
+const PRESENTATION_ASSISTANCE_LIMIT = 3;
 app.get('/api/agenda/:id/presentation', async (req, res) => {
     try {
         await pool.query('ALTER TABLE agenda_items ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0');
@@ -1401,13 +1402,21 @@ app.get('/api/agenda/:id/presentation', async (req, res) => {
         const imagesMap = {};
 
         if (personIds.length > 0) {
+            // Her hane için en son alınan (tarih sınırı olmadan) en fazla 3 yardım.
             const assistanceResult = await pool.query(`
         SELECT person_id, assistance_type, assistance_date, assistance_amount
-        FROM assistance_records
-        WHERE person_id = ANY($1)
-          AND assistance_date >= TO_CHAR(CURRENT_DATE - INTERVAL '1 year', 'YYYY-MM-DD')
-        ORDER BY assistance_date DESC, id DESC`,
-                [personIds]
+        FROM (
+          SELECT person_id, assistance_type, assistance_date, assistance_amount, id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY person_id
+                   ORDER BY NULLIF(assistance_date::text, '') DESC NULLS LAST, id DESC
+                 ) AS rn
+          FROM assistance_records
+          WHERE person_id = ANY($1)
+        ) ranked
+        WHERE rn <= $2
+        ORDER BY person_id, rn`,
+                [personIds, PRESENTATION_ASSISTANCE_LIMIT]
             );
             assistanceResult.rows.forEach(r => {
                 if (!assistanceMap[r.person_id]) assistanceMap[r.person_id] = [];

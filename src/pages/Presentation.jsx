@@ -363,6 +363,7 @@ export function Presentation() {
                                     <div className="flex items-center gap-2 mb-4 pb-3 border-b border-slate-100 shrink-0">
                                         <Briefcase size={18} className="text-emerald-600" />
                                         <h4 className="font-semibold text-slate-800">Kurum Yardım Geçmişi</h4>
+                                        <span className="ml-auto text-xs font-medium text-slate-400">Son 3 yardım</span>
                                     </div>
                                     <div className="flex-1 overflow-y-auto space-y-2 custom-scrollbar">
                                         {currentSlide.assistance_records?.map((rec, rid) => (
