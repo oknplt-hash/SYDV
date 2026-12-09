@@ -67,6 +67,20 @@ function storageRemove(keys) {
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/** Söz verilen süre içinde sonuçlanmazsa hata verir (takılı kalan istekler döngüyü kilitlemesin). */
+function withTimeout(promise, ms, message) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); })
+    ]).finally(() => clearTimeout(timer));
+}
+
+// Arka plan sayfasının bu açılışına özgü kimlik. Eklenti yeniden yüklenince
+// sekmelerde eski (artık yanıt veremeyen) dinleyiciler kalır; yeni kimlik
+// sayesinde sekmeye yeni dinleyici yüklenir.
+const INSTANCE_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
 function randomId() {
     const b = new Uint8Array(16);
     crypto.getRandomValues(b);
@@ -170,12 +184,17 @@ async function findButunlesikTab() {
     return (await findButunlesikTabs())[0] || null;
 }
 
-function injectTransport(tabId) {
+function executeScript(tabId, details) {
     return new Promise((resolve, reject) =>
-        chrome.tabs.executeScript(tabId, { file: 'lib/page-transport.js' }, () => {
+        chrome.tabs.executeScript(tabId, details, () => {
             const err = chrome.runtime.lastError;
             if (err) reject(new Error(err.message)); else resolve();
         }));
+}
+
+async function injectTransport(tabId) {
+    await executeScript(tabId, { code: 'window.__sydvTransportInstance = ' + JSON.stringify(INSTANCE_ID) + ';' });
+    await executeScript(tabId, { file: 'lib/page-transport.js' });
 }
 
 function sendToTab(tabId, msg) {
@@ -218,15 +237,31 @@ function responseLike(r) {
 }
 
 async function tabFetch(tab, url, opts) {
-    await injectTransport(tab.id);
-    const resp = await sendToTab(tab.id, { type: 'sydvAmfRequest', url, body: toBase64(opts.body) });
+    await withTimeout(injectTransport(tab.id), 10000, 'Sekmeye bağlanılamadı (zaman aşımı).');
+    const msg = { type: 'sydvAmfRequest', instance: INSTANCE_ID, url, body: toBase64(opts.body) };
+    let resp;
+    try {
+        resp = await withTimeout(sendToTab(tab.id, msg), 45000, 'Sekmeden yanıt gelmedi (zaman aşımı).');
+    } catch (e) {
+        // Sekme o sırada yenilendi ya da dinleyici kayboldu: bir kez yeniden yükleyip dene.
+        if (!/message port closed|Receiving end does not exist|yanıt gelmedi/i.test(e.message)) throw e;
+        await sleep(500);
+        await withTimeout(injectTransport(tab.id), 10000, 'Sekmeye bağlanılamadı (zaman aşımı).');
+        resp = await withTimeout(sendToTab(tab.id, msg), 45000, 'Sekmeden yanıt gelmedi (zaman aşımı).');
+    }
     if (!resp.ok) throw new Error(resp.error || 'Sekmeden istek gönderilemedi.');
     return responseLike(resp);
 }
 
 async function backgroundFetch(url, opts) {
     await refreshCookies();
-    return fetch(url, opts);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    try {
+        return await fetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 // ----------------------------------------------------------- Bütünleşik işleri
@@ -377,23 +412,32 @@ if (chrome.permissions.onRemoved) chrome.permissions.onRemoved.addListener(() =>
 // --------------------------------------------------------------- SYDV yoklama
 
 async function sydvRequest(path, body) {
-    let res;
+    // Yanıt gelmeyen bir istek yoklama döngüsünü sonsuza kadar kilitlemesin
+    // (uyku modu, ağ değişimi vb. sonrası görülen "bağlanmıyor" durumu).
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
+    let res, data = null;
     try {
-        res = await fetch(state.config.sydvUrl + '/api' + path, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + state.config.agentToken
-            },
-            body: JSON.stringify(body)
-        });
-    } catch (e) {
-        throw new Error(state.hostPermission
-            ? 'SYDV sunucusuna ulaşılamadı (' + e.message + ').'
-            : 'SYDV sunucusuna ulaşılamadı. Eklentiye SYDV erişim izni verin.');
+        try {
+            res = await fetch(state.config.sydvUrl + '/api' + path, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + state.config.agentToken
+                },
+                body: JSON.stringify(body),
+                signal: ctrl.signal
+            });
+        } catch (e) {
+            if (e.name === 'AbortError') throw new Error('SYDV sunucusu zamanında yanıt vermedi.');
+            throw new Error(state.hostPermission
+                ? 'SYDV sunucusuna ulaşılamadı (' + e.message + ').'
+                : 'SYDV sunucusuna ulaşılamadı. Eklentiye SYDV erişim izni verin.');
+        }
+        try { data = await res.json(); } catch { /* boş yanıt */ }
+    } finally {
+        clearTimeout(timer);
     }
-    let data = null;
-    try { data = await res.json(); } catch { /* boş yanıt */ }
     if (res.status === 401) {
         const err = new Error((data && data.error) || 'Eklenti anahtarı geçersiz.');
         err.code = 'UNAUTHORIZED';
@@ -406,7 +450,7 @@ async function sydvRequest(path, body) {
 async function handleJob(job) {
     let payload;
     try {
-        const result = await runFetch(job.file_no);
+        const result = await withTimeout(runFetch(job.file_no), 80000, 'Bütünleşik sorgusu zaman aşımına uğradı.');
         payload = { agent_id: state.config.agentId, result };
     } catch (e) {
         payload = { agent_id: state.config.agentId, error: e.message || String(e) };
@@ -464,7 +508,7 @@ async function pollLoop(generation) {
                 state.sydvError = e.message;
                 updateBadge();
                 await sleep(backoff);
-                backoff = Math.min(backoff * 2, 30000);
+                backoff = Math.min(backoff * 2, 10000);
             }
         }
     } finally {
@@ -497,7 +541,7 @@ function normalizeUsername(name) {
 
 async function login({ sydvUrl, username, password }) {
     username = normalizeUsername(username);
-    const base = normalizeUrl(sydvUrl);
+    let base = normalizeUrl(sydvUrl);
     if (!base) throw new Error('SYDV adresini girin.');
     const loginRes = await fetch(base + '/api/auth/login', {
         method: 'POST',
@@ -506,6 +550,12 @@ async function login({ sydvUrl, username, password }) {
     });
     const loginData = await loginRes.json().catch(() => ({}));
     if (!loginRes.ok || !loginData.token) throw new Error(loginData.error || 'SYDV girişi başarısız.');
+    // Adres başka bir adrese yönlendiriyorsa (ör. ssydv.online -> www.ssydv.online)
+    // yoklamada da son adresi kullan; yönlendirme her istekte CORS'a takılabiliyor.
+    if (loginRes.redirected && loginRes.url) {
+        const finalOrigin = originOf(loginRes.url);
+        if (finalOrigin) base = finalOrigin;
+    }
 
     const tokenRes = await fetch(base + '/api/external/agent-token', {
         method: 'POST',

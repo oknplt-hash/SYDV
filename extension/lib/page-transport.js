@@ -7,8 +7,12 @@
 /* global chrome */
 (function () {
     'use strict';
-    if (window.__sydvPageTransport) return;
-    window.__sydvPageTransport = true;
+    // Arka plan sayfası her açılışında yeni bir kimlik verir. Eklenti yeniden
+    // yüklendiğinde eski dinleyici yanıt veremez ("message port closed");
+    // kimlik değiştiyse yeni dinleyici kurulur.
+    const instance = window.__sydvTransportInstance || '';
+    if (window.__sydvPageTransport === instance) return;
+    window.__sydvPageTransport = instance;
 
     function toBase64(bytes) {
         let bin = '';
@@ -27,6 +31,7 @@
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!msg || msg.type !== 'sydvAmfRequest') return false;
+        if (msg.instance && msg.instance !== instance) return false; // eski kurulumun dinleyicisi
         fetch(msg.url, {
             method: 'POST',
             credentials: 'include',
