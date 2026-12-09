@@ -2,7 +2,7 @@
     "manifest_version": 2,
     "name": "SYDV Bütünleşik Köprüsü",
     "short_name": "SYDV Köprü",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "SYDV uygulamasındaki \"Sistemden Çek\" butonunun Bütünleşik sistemden hane bilgilerini almasını sağlar.",
     "minimum_chrome_version": "80",
     "background": {
