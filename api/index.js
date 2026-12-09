@@ -3,7 +3,7 @@ import cors from 'cors';
 import morgan from 'morgan';
 import multer from 'multer';
 import sharp from 'sharp';
-import ExcelJS from 'exceljs';
+import { buildAgendaWorkbook, reportFileName } from './_lib/agendaReport.js';
 import pkg from 'pg';
 const { Pool } = pkg;
 import dotenv from 'dotenv';
@@ -539,80 +539,62 @@ app.get('/api/agenda/:id/report.xlsx', async (req, res) => {
     try {
         const agendaResult = await pool.query('SELECT * FROM agendas WHERE id = $1', [req.params.id]);
         if (agendaResult.rows.length === 0) return res.status(404).end();
+        const agenda = agendaResult.rows[0];
 
         const itemsResult = await pool.query(`
-            SELECT p.file_no, p.full_name, p.phone, ai.application_date, ai.assistance_type, ai.notes,
-                   p.address, p.social_security, p.household_size, p.children_count, p.student_count,
-                   p.household_income, p.per_capita_income
+            SELECT ai.id AS agenda_item_id, ai.application_date, ai.assistance_type, ai.notes,
+                   p.id AS person_id, p.file_no, p.full_name, p.national_id, p.birth_date, p.spouse_name,
+                   p.phone, p.address, p.social_security, p.disability_status, p.disability_rate,
+                   p.household_size, p.children_count, p.student_count,
+                   p.household_income, p.per_capita_income, p.central_assistance, p.household_description
             FROM agenda_items ai
             JOIN persons p ON p.id = ai.person_id
             WHERE ai.agenda_id = $1
             ORDER BY ai.sort_order ASC, ai.created_at DESC`,
             [req.params.id]
         );
+        const items = itemsResult.rows.map(row => ({
+            ...row,
+            central_assistance: parseJsonSafe(row.central_assistance)
+        }));
 
-        const workbook = new ExcelJS.Workbook();
-        const worksheet = workbook.addWorksheet('Gündem Raporu');
-
-        worksheet.columns = [
-            { header: 'Dosya No', key: 'file_no', width: 12 },
-            { header: 'Ad Soyad', key: 'full_name', width: 25 },
-            { header: 'Telefon', key: 'phone', width: 15 },
-            { header: 'Başvuru Tarihi', key: 'application_date', width: 15 },
-            { header: 'Yardım Türü', key: 'assistance_type', width: 20 },
-            { header: 'Notlar', key: 'notes', width: 35 },
-            { header: 'Adres', key: 'address', width: 40 },
-            { header: 'Sosyal Güvence', key: 'social_security', width: 15 },
-            { header: 'Hane Nüfusu', key: 'household_size', width: 12 },
-            { header: 'Çocuk', key: 'children_count', width: 10 },
-            { header: 'Öğrenci', key: 'student_count', width: 10 },
-            { header: 'Hane Geliri (TL)', key: 'household_income', width: 15 },
-            { header: 'Kişi Başı (TL)', key: 'per_capita_income', width: 15 }
-        ];
-
-        // Header Style
-        const headerRow = worksheet.getRow(1);
-        headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        headerRow.fill = {
-            type: 'pattern',
-            pattern: 'solid',
-            fgColor: { argb: 'FF2563EB' } // Blue-600
-        };
-        headerRow.alignment = { vertical: 'middle', horizontal: 'center' };
-
-        itemsResult.rows.forEach((row, index) => {
-            const addedRow = worksheet.addRow(row);
-            // Zebra striping
-            if (index % 2 === 1) {
-                addedRow.fill = {
-                    type: 'pattern',
-                    pattern: 'solid',
-                    fgColor: { argb: 'FFF9FAFB' }
-                };
-            }
-            addedRow.alignment = { vertical: 'middle' };
-        });
-
-        // Add border to all cells
-        worksheet.eachRow((row) => {
-            row.eachCell((cell) => {
-                cell.border = {
-                    top: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-                    left: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-                    bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-                    right: { style: 'thin', color: { argb: 'FFE5E7EB' } }
-                };
+        // Her hane için en son alınan en fazla 3 yardım (sunumdaki ile aynı).
+        const history = {};
+        const personIds = [...new Set(items.map(r => r.person_id))];
+        if (personIds.length > 0) {
+            const historyResult = await pool.query(`
+                SELECT person_id, assistance_type, assistance_date, assistance_amount
+                FROM (
+                  SELECT person_id, assistance_type, assistance_date, assistance_amount, id,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY person_id
+                           ORDER BY NULLIF(assistance_date::text, '') DESC NULLS LAST, id DESC
+                         ) AS rn
+                  FROM assistance_records
+                  WHERE person_id = ANY($1)
+                ) ranked
+                WHERE rn <= 3
+                ORDER BY person_id, rn`,
+                [personIds]
+            );
+            historyResult.rows.forEach(r => {
+                (history[r.person_id] ||= []).push(r);
             });
-        });
+        }
+
+        const workbook = await buildAgendaWorkbook({ agenda, items, history, normalize: normalizeDescription });
+        const fileName = reportFileName(agenda);
+        const asciiName = fileName.normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/"/g, '');
 
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', `attachment; filename=gundem_${req.params.id}_rapor.xlsx`);
+        res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`);
 
         await workbook.xlsx.write(res);
         res.end();
     } catch (error) {
         console.error("Excel Export Error:", error);
-        res.status(500).end();
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
     }
 });
 
