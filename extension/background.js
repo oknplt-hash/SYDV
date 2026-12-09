@@ -25,19 +25,29 @@ const state = {
     loopGeneration: 0
 };
 
-// İstekler mümkünse açık Bütünleşik sekmesinin içinden gönderilir (sistemin
-// kendi isteği gibi görünür). Sekme yoksa ya da ulaşılamazsa arka plandan.
+// İstekler açık Bütünleşik sekmesinin içinden gönderilir (sistemin kendi
+// isteği gibi görünür, oturum çerezleri birinci taraf çerez olarak eklenir).
+// Bazı kurulumlarda oturum çerezi eklentiye görünmez; bu yüzden sekme varken
+// arka plana düşülmez (düşülürse gerçek hata yerine yanıltıcı "oturum kapalı"
+// hatası görünüyordu). Arka plan yalnızca hiç Bütünleşik sekmesi yoksa denenir.
 const client = new ButunlesikClient({
     fetch: async (url, opts) => {
-        const tab = await findButunlesikTab();
-        if (tab) {
-            try {
-                const res = await tabFetch(tab, url, opts);
-                state.lastTransport = 'sekme';
-                return res;
-            } catch (e) {
-                console.warn('Sekme üzerinden gönderilemedi, arka plandan denenecek:', e.message);
+        const tabs = await findButunlesikTabs();
+        if (tabs.length) {
+            let lastErr = null;
+            for (const tab of tabs) {
+                try {
+                    const res = await tabFetch(tab, url, opts);
+                    state.lastTransport = 'sekme';
+                    return res;
+                } catch (e) {
+                    lastErr = e;
+                    console.warn('Sekme üzerinden gönderilemedi (' + tab.id + '):', e.message);
+                }
             }
+            state.lastTransport = 'sekme';
+            throw new Error('Bütünleşik sekmesine ulaşılamadı (' + (lastErr ? lastErr.message : '?') +
+                '). Bütünleşik sekmesini yenileyip tekrar deneyin.');
         }
         state.lastTransport = 'arka plan';
         return backgroundFetch(url, opts);
@@ -150,13 +160,14 @@ const BUTUNLESIK_TAB_PATTERN = 'https://butunlesik.aile.gov.tr/*';
 function findButunlesikTabs() {
     return new Promise(resolve => chrome.tabs.query({ url: BUTUNLESIK_TAB_PATTERN }, tabs => {
         void chrome.runtime.lastError;
-        resolve((tabs || []).filter(t => !t.discarded && /^https:\/\/butunlesik\.aile\.gov\.tr\/VO\//i.test(t.url || '')));
+        const list = (tabs || []).filter(t => !t.discarded && /^https:\/\/butunlesik\.aile\.gov\.tr\/VO\//i.test(t.url || ''));
+        list.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+        resolve(list);
     }));
 }
 
 async function findButunlesikTab() {
-    const tabs = await findButunlesikTabs();
-    return tabs.find(t => t.active) || tabs[0] || null;
+    return (await findButunlesikTabs())[0] || null;
 }
 
 function injectTransport(tabId) {
@@ -236,7 +247,13 @@ function markButunlesikError(e) {
     updateBadge();
 }
 
-async function checkButunlesik() {
+let checkPromise = null;
+function checkButunlesik() {
+    if (!checkPromise) checkPromise = doCheckButunlesik().finally(() => { checkPromise = null; });
+    return checkPromise;
+}
+
+async function doCheckButunlesik() {
     try {
         const tab = await findButunlesikTab();
         if (!tab && !(await refreshCookies())) {
@@ -257,6 +274,17 @@ async function checkButunlesik() {
     }
 }
 
+// Oturum durumu yalnızca açılışta kontrol edilirse (ör. tarayıcı açılırken
+// Bütünleşik henüz açık değilken) "kapalı" olarak takılı kalıyordu. Bütünleşik
+// sekmesi yüklendiğinde ve düzenli aralıklarla yeniden kontrol et.
+let tabCheckTimer = null;
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (info.status !== 'complete' || !/^https:\/\/butunlesik\.aile\.gov\.tr\/VO\//i.test(tab.url || '')) return;
+    clearTimeout(tabCheckTimer);
+    tabCheckTimer = setTimeout(checkButunlesik, 3000);
+});
+setInterval(() => { if (!state.loopRunning) checkButunlesik(); }, 2 * 60 * 1000);
+
 /** Sorunu bulmak için her iki gönderim yolunu ayrı ayrı dener; rapor metni döner. */
 async function diagnose() {
     const lines = [];
@@ -275,9 +303,14 @@ async function diagnose() {
     const tabs = await findButunlesikTabs();
     add('Açık Bütünleşik sekmesi: ' + (tabs.length ? tabs.map(t => (t.url || '').replace(/^https:\/\/[^/]+/, '')).join(', ') : 'YOK'));
 
-    const modes = [['sekme', tabs[0]], ['arka plan', null]];
+    add('Eklenti durumu: ' + state.butunlesik + (state.lastTransport ? ' (yol: ' + state.lastTransport + ')' : '') +
+        (state.butunlesikError ? ' — ' + state.butunlesikError : ''));
+
+    const modes = tabs.map((t, i) => ['sekme ' + (i + 1) + (t.active ? ' (etkin)' : ''), t]);
+    if (!tabs.length) modes.push(['sekme', null]);
+    modes.push(['arka plan', null]);
     for (const [label, tab] of modes) {
-        if (label === 'sekme' && !tab) { add('[sekme] atlandı: açık Bütünleşik sekmesi yok'); continue; }
+        if (label.indexOf('sekme') === 0 && !tab) { add('[sekme] atlandı: açık Bütünleşik sekmesi yok'); continue; }
         const c = new ButunlesikClient({ fetch: tab ? (u, o) => tabFetch(tab, u, o) : backgroundFetch });
         try {
             await c.ping();
@@ -293,6 +326,9 @@ async function diagnose() {
             add('[' + label + '] oturum HATASI: ' + (e.code || '') + ' ' + e.message + (e.detail ? '\n    ayrıntı: ' + e.detail : ''));
         }
     }
+    // Teşhisten sonra eklentinin kendi durumunu da güncelle.
+    await checkButunlesik();
+    add('Kontrol sonrası eklenti durumu: ' + state.butunlesik + (state.butunlesikError ? ' — ' + state.butunlesikError : ''));
     return lines.join('\n');
 }
 

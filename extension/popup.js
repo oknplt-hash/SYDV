@@ -145,5 +145,10 @@ $('testForm').addEventListener('submit', e => {
     });
 });
 
-send({ type: 'getState' }).then(r => r && render(r.state));
+send({ type: 'getState' }).then(r => {
+    if (!r) return;
+    render(r.state);
+    // Açılır pencere açıldığında oturum durumu güncel değilse hemen yeniden kontrol et.
+    if (r.state && r.state.butunlesik !== 'ok') send({ type: 'checkButunlesik' }).then(c => c && render(c.state));
+});
 setInterval(() => send({ type: 'getState' }).then(r => r && render(r.state)), 2000);
