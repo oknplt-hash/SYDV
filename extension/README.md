@@ -8,7 +8,7 @@ aracılığıyla Bütünleşik Sosyal Yardım Bilgi Sistemi'nden alır.
 ```
 SYDV (güncel Chrome)                 SYDV sunucusu                Eklenti (Bütünleşik'in açık olduğu Chrome)
 ────────────────────                 ─────────────                ──────────────────────────────────────────
-"Sistemden Çek" ──► iş oluştur ──►   external_fetch_jobs  ◄── yoklama (her ~7 sn)
+"Sistemden Çek" ──► iş oluştur ──►   external_fetch_jobs  ◄── uzun yoklama (≤60 sn)
                                           │                        │
                                           └──── iş ───────────────►│  Bütünleşik oturumuyla AMF sorguları
                                                                    │  (hane, üyeler, merkezi sorgu, gelir, yardımlar)
@@ -62,4 +62,9 @@ SYDV bunu hemen bildirir.
 * **"Bütünleşik sistemde oturum açık değil"**: Bütünleşik'e yeniden giriş yapın.
 * **"Yeniden giriş gerekli"**: Eklenti anahtarının süresi dolmuş ya da sunucunun
   `SECRET_KEY` değeri değişmiş. Eklentiden tekrar bağlanın.
+* **"Vercel güvenlik duvarı isteği engelledi"**: İstek SYDV'ye ulaşmadan Vercel'de
+  durduruldu. Eklenti kendiliğinden yeniden dener. Sık oluyorsa Vercel → Firewall'da
+  `/api/agent`, `/api/auth/login` ve `/api/external/agent-token` için **Bypass**
+  kuralı ekleyin (Pro planda: **System Bypass Rules**'a bilgisayarın IP'sini ekleyin).
+  **Tanılama raporu**'ndaki `[SYDV]` satırı bağlantıyı ayrıca sınar.
 * Ayrıntılı hata kaydı: `chrome://extensions` → eklenti → **arka plan sayfası** → Console.

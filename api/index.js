@@ -624,7 +624,8 @@ const AGENT_ONLINE_SECONDS = 30;   // bu süre içinde yoklama yapan eklenti "ç
 const JOB_PENDING_SECONDS = 90;    // alınmayan iş bu süreden sonra zaman aşımına düşer
 const JOB_PROCESSING_SECONDS = 90; // alınıp sonuçlanmayan iş bu süreden sonra zaman aşımına düşer
 const JOB_RETENTION_MINUTES = 30;  // kişisel veri içerdiği için sonuçlar kısa süre saklanır
-const AGENT_POLL_WAIT_MS = 5000;   // uzun yoklama süresi (Vercel süre sınırının epey altında)
+const AGENT_POLL_WAIT_MS = 60000;  // uzun yoklama süresi (vercel.json maxDuration'ın altında kalmalı)
+const AGENT_HEARTBEAT_MS = 10000;  // uzun yoklama sürerken "çevrimiçi" kaydının yenilenme aralığı
 
 let externalTablesReady = null;
 function ensureExternalTables() {
@@ -813,13 +814,20 @@ app.post('/api/agent/poll', async (req, res) => {
         await heartbeat();
 
         // Uzun yoklama: iş gelene ya da süre dolana kadar saniyede bir bak.
+        // Bekleme, çevrimiçi sayılma süresinden uzun olduğu için arada
+        // "çevrimiçi" kaydı da yenilenir.
         const deadline = Date.now() + wait;
+        let lastBeat = Date.now();
         let closed = false;
         res.on('close', () => { if (!res.writableEnded) closed = true; });
         for (;;) {
             const job = await claimNextJob(agent_id);
             if (job) return res.json({ job });
             if (closed || Date.now() >= deadline) break;
+            if (Date.now() - lastBeat >= AGENT_HEARTBEAT_MS) {
+                await heartbeat();
+                lastBeat = Date.now();
+            }
             await sleep(1000);
         }
         await heartbeat();
