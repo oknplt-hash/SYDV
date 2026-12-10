@@ -60,6 +60,9 @@ SYDV bunu hemen bildirir.
 * **"Bütünleşik eklentisi çevrimiçi değil"**: Eklentinin kurulu olduğu Chrome
   kapalı ya da eklentide SYDV'ye bağlanılmamış. Rozeti kontrol edin.
 * **"Bütünleşik sistemde oturum açık değil"**: Bütünleşik'e yeniden giriş yapın.
+  Girişten sonra eklenti durumu birkaç saniye içinde kendiliğinden yenilenir
+  (v1.0.5). Bütünleşik sekmesi açıkken sorgular her zaman sekme üzerinden yapılır;
+  tanılamadaki "[arka plan] oturum HATASI" satırı bu durumda yalnızca bilgi içindir.
 * **"Yeniden giriş gerekli"**: Eklenti anahtarının süresi dolmuş ya da sunucunun
   `SECRET_KEY` değeri değişmiş. Eklentiden tekrar bağlanın.
 * **"Vercel güvenlik duvarı isteği engelledi"**: İstek SYDV'ye ulaşmadan Vercel'de

@@ -25,24 +25,46 @@ const state = {
     loopGeneration: 0
 };
 
-// İstekler mümkünse açık Bütünleşik sekmesinin içinden gönderilir (sistemin
-// kendi isteği gibi görünür). Sekme yoksa ya da ulaşılamazsa arka plandan.
+// İstekler açık Bütünleşik sekmesinin içinden gönderilir (sistemin kendi
+// isteği gibi görünür). Arka plan yalnızca hiç Bütünleşik sekmesi yoksa
+// kullanılır.
+//
+// Neden arka plana düşülmüyor: Bütünleşik'e yeniden giriş yapıldığında oturum
+// çerezi eklentinin arka plan sayfasının gördüğü çerez deposunda bulunmayabilir
+// (tanılamada yalnızca BIGipServer çerezi görünüyor). Sekme bir an için
+// ulaşılamazsa (sayfa giriş sonrası yeniden yükleniyor vb.) arka plana düşmek
+// hem "oturum açık değil" diye yanlış bir hata gösteriyor hem de sekmenin
+// oturumuna ait DSId'yi başka bir HTTP oturumunda kullanıp bağlantıyı
+// bozuyordu.
 const client = new ButunlesikClient({
     fetch: async (url, opts) => {
-        const tab = await findButunlesikTab();
-        if (tab) {
+        const tabs = await findButunlesikTabs();
+        if (!tabs.length) {
+            if (state.lastTransport && state.lastTransport !== 'arka plan') client.dsId = null;
+            state.lastTransport = 'arka plan';
+            return backgroundFetch(url, opts);
+        }
+        // Etkin sekme önce; o olmazsa diğer Bütünleşik sekmeleri.
+        tabs.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+        let lastError = null;
+        for (const tab of tabs) {
             try {
                 const res = await tabFetch(tab, url, opts);
                 state.lastTransport = 'sekme';
                 return res;
             } catch (e) {
-                console.warn('Sekme üzerinden gönderilemedi, arka plandan denenecek:', e.message);
+                lastError = e;
+                console.warn('Sekme ' + tab.id + ' üzerinden gönderilemedi:', e.message);
             }
         }
-        state.lastTransport = 'arka plan';
-        return backgroundFetch(url, opts);
+        throw new Error('Bütünleşik sekmesine ulaşılamadı (' + (lastError ? lastError.message : '?') +
+            '). Bütünleşik sekmesini yenileyip tekrar deneyin.');
     }
 });
+
+// Eklenti yeniden yüklendiğinde sekmede eski (artık çalışmayan) dinleyici
+// kalabiliyor; her arka plan sayfası örneği kendi kimliğiyle enjekte eder.
+const TRANSPORT_INSTANCE = Date.now().toString(36) + Math.random().toString(36).slice(2);
 
 // ------------------------------------------------------------------ Yardımcılar
 
@@ -120,6 +142,20 @@ function publicState() {
 
 let cookieHeader = '';
 
+function mergeCookieHeaders(first, second) {
+    const seen = {};
+    const out = [];
+    for (const part of (first + ';' + second).split(';')) {
+        const p = part.trim();
+        if (!p) continue;
+        const name = p.split('=')[0];
+        if (seen[name]) continue;
+        seen[name] = true;
+        out.push(p);
+    }
+    return out.join('; ');
+}
+
 async function refreshCookies() {
     const cookies = await new Promise(resolve =>
         chrome.cookies.getAll({ url: AMF_URL }, c => resolve(c || [])));
@@ -130,13 +166,19 @@ async function refreshCookies() {
 chrome.webRequest.onBeforeSendHeaders.addListener(
     details => {
         if (details.tabId !== -1) return {}; // yalnızca eklentinin kendi istekleri
+        // Tarayıcının kendi eklediği çerezler silinmez; eksik olanlar eklenir.
+        // (Eskiden tarayıcının Cookie başlığı tamamen değiştiriliyordu; çerez
+        // API'sinin görmediği bir oturum çerezi varsa o da siliniyordu.)
+        let browserCookie = '';
         const headers = details.requestHeaders.filter(h => {
             const n = h.name.toLowerCase();
-            return n !== 'origin' && n !== 'referer' && !(n === 'cookie' && cookieHeader);
+            if (n === 'cookie') { browserCookie = h.value || ''; return false; }
+            return n !== 'origin' && n !== 'referer';
         });
         headers.push({ name: 'Origin', value: 'https://butunlesik.aile.gov.tr' });
         headers.push({ name: 'Referer', value: BASE_URL + '/UYGULAMA.swf' });
-        if (cookieHeader) headers.push({ name: 'Cookie', value: cookieHeader });
+        const merged = mergeCookieHeaders(browserCookie, cookieHeader);
+        if (merged) headers.push({ name: 'Cookie', value: merged });
         return { requestHeaders: headers };
     },
     { urls: [AMF_URL] },
@@ -159,12 +201,17 @@ async function findButunlesikTab() {
     return tabs.find(t => t.active) || tabs[0] || null;
 }
 
-function injectTransport(tabId) {
+function executeScript(tabId, details) {
     return new Promise((resolve, reject) =>
-        chrome.tabs.executeScript(tabId, { file: 'lib/page-transport.js' }, () => {
+        chrome.tabs.executeScript(tabId, details, () => {
             const err = chrome.runtime.lastError;
             if (err) reject(new Error(err.message)); else resolve();
         }));
+}
+
+async function injectTransport(tabId) {
+    await executeScript(tabId, { code: 'window.__sydvTransportInstance = ' + JSON.stringify(TRANSPORT_INSTANCE) + ';' });
+    await executeScript(tabId, { file: 'lib/page-transport.js' });
 }
 
 function sendToTab(tabId, msg) {
@@ -208,7 +255,7 @@ function responseLike(r) {
 
 async function tabFetch(tab, url, opts) {
     await injectTransport(tab.id);
-    const resp = await sendToTab(tab.id, { type: 'sydvAmfRequest', url, body: toBase64(opts.body) });
+    const resp = await sendToTab(tab.id, { type: 'sydvAmfRequest', instance: TRANSPORT_INSTANCE, url, body: toBase64(opts.body) });
     if (!resp.ok) throw new Error(resp.error || 'Sekmeden istek gönderilemedi.');
     return responseLike(resp);
 }
@@ -291,9 +338,12 @@ async function diagnose() {
     const add = s => lines.push(s);
     add('SYDV Bütünleşik Köprüsü v' + VERSION + ' — ' + new Date().toLocaleString('tr-TR'));
     add('Tarayıcı: ' + navigator.userAgent);
-    add('SYDV: ' + (state.config ? state.config.sydvUrl + ' (' + state.sydv + ')' : 'bağlı değil') +
-        (state.sydvError ? ' — ' + state.sydvError : ''));
+    add('SYDV: ' + (state.config ? state.config.sydvUrl + ' (' + state.sydv + ')' +
+            (state.sydvError ? ' — ' + state.sydvError : '')
+        : 'bağlı değil — eklentide SYDV hesabıyla "Bağlan" yapılmadan "Sistemden Çek" çalışmaz'));
     add(await diagnoseSydv());
+    add('Bütünleşik durumu: ' + state.butunlesik + (state.butunlesikError ? ' — ' + state.butunlesikError : '') +
+        (state.lastTransport ? ' (son yol: ' + state.lastTransport + ')' : ''));
 
     const amfCookies = await new Promise(r => chrome.cookies.getAll({ url: AMF_URL }, c => r(c || [])));
     add('AMF adresi için çerezler: ' + (amfCookies.length
@@ -321,6 +371,9 @@ async function diagnose() {
             add('[' + label + '] oturum: OK (' + (who.name || '?') + ')');
         } catch (e) {
             add('[' + label + '] oturum HATASI: ' + (e.code || '') + ' ' + e.message + (e.detail ? '\n    ayrıntı: ' + e.detail : ''));
+            if (label === 'arka plan' && tabs.length) {
+                add('    (Bütünleşik sekmesi açıkken sorgular sekme üzerinden yapılır; bu satır yalnızca bilgi içindir.)');
+            }
         }
     }
     return lines.join('\n');
@@ -339,6 +392,39 @@ async function runFetch(fileNo) {
         state.lastJob = { fileNo, ok: false, message: e.message, at: Date.now() };
         throw e;
     }
+}
+
+// ------------------------------------------- Bütünleşik'e yeniden giriş
+//
+// Bütünleşik'ten çıkış/giriş yapıldığında eski durum ("oturum kapalı") ve
+// eski oturuma ait DSId en fazla 3 dakikada bir yapılan kontrole kadar
+// kalıyordu; SYDV bağlı değilse hiç yenilenmiyordu. Bu sürede eklenti
+// "bağlanamıyor" görünüyor, sonra kendiliğinden düzeliyordu. Artık Bütünleşik
+// sekmesi yüklendiğinde ya da çerezleri değiştiğinde durum hemen yenilenir.
+
+let relogTimer = null;
+function onButunlesikChanged() {
+    clearTimeout(relogTimer);
+    relogTimer = setTimeout(() => {
+        client.dsId = null; // eski HTTP oturumunun FlexClient kimliği
+        checkButunlesik();
+    }, 2000);
+}
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (info.status === 'complete' && /^https:\/\/butunlesik\.aile\.gov\.tr\/VO\//i.test((tab && tab.url) || '')) {
+        onButunlesikChanged();
+    }
+});
+
+if (chrome.cookies.onChanged) {
+    chrome.cookies.onChanged.addListener(change => {
+        const c = change.cookie || {};
+        if (/(^|\.)butunlesik\.aile\.gov\.tr$/i.test(String(c.domain || '').replace(/^\./, '')) &&
+            !/^BIGipServer/i.test(c.name || '')) {
+            onButunlesikChanged();
+        }
+    });
 }
 
 // ----------------------------------------------------- SYDV erişim izni
@@ -434,7 +520,10 @@ async function pollLoop(generation) {
     try {
         while (generation === state.loopGeneration && state.config && state.config.agentToken) {
             // Bütünleşik oturumunu birkaç dakikada bir doğrula (rozet ve SYDV'deki durum için).
-            if (Date.now() - lastSessionCheck > 3 * 60 * 1000) {
+            // Oturum kapalı görünüyorsa daha sık bak: yeniden girişten sonra
+            // durum dakikalarca "kapalı" kalmasın.
+            const checkEvery = state.butunlesik === 'ok' ? 3 * 60 * 1000 : 20 * 1000;
+            if (Date.now() - lastSessionCheck > checkEvery) {
                 lastSessionCheck = Date.now();
                 checkButunlesik();
             }
