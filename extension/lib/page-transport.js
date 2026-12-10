@@ -7,8 +7,11 @@
 /* global chrome */
 (function () {
     'use strict';
-    if (window.__sydvPageTransport) return;
-    window.__sydvPageTransport = true;
+    // Eklenti yeniden yüklenince sekmede eski bayrak kalır ama eski dinleyici
+    // artık çalışmaz; bu yüzden bayrak arka plan sayfası örneğine bağlıdır.
+    const instance = window.__sydvTransportInstance || 'default';
+    if (window.__sydvPageTransport === instance) return;
+    window.__sydvPageTransport = instance;
 
     function toBase64(bytes) {
         let bin = '';
@@ -26,7 +29,7 @@
     }
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-        if (!msg || msg.type !== 'sydvAmfRequest') return false;
+        if (!msg || msg.type !== 'sydvAmfRequest' || (msg.instance && msg.instance !== instance)) return false;
         fetch(msg.url, {
             method: 'POST',
             credentials: 'include',
