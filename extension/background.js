@@ -304,14 +304,44 @@ async function checkButunlesik() {
     }
 }
 
+/**
+ * SYDV sunucusuna ulaşılabildiğini anahtarsız bir istekle sınar: uygulama
+ * 401 + JSON döndürmelidir (iş almaz, kayıt değiştirmez). Başka bir yanıt,
+ * isteğin yolda (ör. Vercel güvenlik duvarında) durdurulduğunu gösterir.
+ */
+async function diagnoseSydv() {
+    const base = state.config ? state.config.sydvUrl : '';
+    if (!base) return '[SYDV] test atlandı: SYDV adresi kayıtlı değil';
+    const started = Date.now();
+    let res;
+    try {
+        res = await fetch(base + '/api/agent/poll', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+        });
+    } catch (e) {
+        return '[SYDV] ulaşılamadı: ' + e.message;
+    }
+    const ms = Date.now() - started;
+    const mitigated = res.headers.get('x-vercel-mitigated');
+    let data = null;
+    try { data = await res.json(); } catch { /* JSON değil */ }
+    if (res.status === 401 && data && data.error) return '[SYDV] bağlantı: OK (' + ms + ' ms)';
+    return '[SYDV] bağlantı HATASI: HTTP ' + res.status + (mitigated ? ' (x-vercel-mitigated: ' + mitigated + ')' : '') +
+        (data && data.error ? ' — ' + data.error : ' — yanıt SYDV uygulamasından gelmiyor (güvenlik duvarı?)');
+}
+
 /** Sorunu bulmak için her iki gönderim yolunu ayrı ayrı dener; rapor metni döner. */
 async function diagnose() {
     const lines = [];
     const add = s => lines.push(s);
     add('SYDV Bütünleşik Köprüsü v' + VERSION + ' — ' + new Date().toLocaleString('tr-TR'));
     add('Tarayıcı: ' + navigator.userAgent);
-    add('SYDV: ' + (state.config ? state.config.sydvUrl + ' (' + state.sydv + ')'
+    add('SYDV: ' + (state.config ? state.config.sydvUrl + ' (' + state.sydv + ')' +
+            (state.sydvError ? ' — ' + state.sydvError : '')
         : 'bağlı değil — eklentide SYDV hesabıyla "Bağlan" yapılmadan "Sistemden Çek" çalışmaz'));
+    add(await diagnoseSydv());
     add('Bütünleşik durumu: ' + state.butunlesik + (state.butunlesikError ? ' — ' + state.butunlesikError : '') +
         (state.lastTransport ? ' (son yol: ' + state.lastTransport + ')' : ''));
 
@@ -426,6 +456,22 @@ if (chrome.permissions.onRemoved) chrome.permissions.onRemoved.addListener(() =>
 
 // --------------------------------------------------------------- SYDV yoklama
 
+// SYDV uygulaması hatalarını her zaman JSON ile döndürür. JSON olmayan bir
+// 403/429 yanıtı, isteğin uygulamaya ulaşmadan Vercel'in güvenlik duvarında
+// (otomatik DDoS koruması, bot koruması, özel kural) durdurulduğunu gösterir.
+const FIREWALL_STATUSES = [403, 429];
+
+function sydvHttpError(res, data) {
+    const mitigated = res.headers.get('x-vercel-mitigated');
+    if (!(data && data.error) && (mitigated || FIREWALL_STATUSES.includes(res.status))) {
+        const err = new Error('SYDV sunucusunun önündeki Vercel güvenlik duvarı isteği engelledi (HTTP ' +
+            res.status + (mitigated ? ', ' + mitigated : '') + '). Eklenti biraz bekleyip kendiliğinden yeniden dener.');
+        err.code = 'FIREWALL';
+        return err;
+    }
+    return new Error((data && data.error) || ('SYDV hata döndürdü (HTTP ' + res.status + ')'));
+}
+
 async function sydvRequest(path, body) {
     let res;
     try {
@@ -449,7 +495,7 @@ async function sydvRequest(path, body) {
         err.code = 'UNAUTHORIZED';
         throw err;
     }
-    if (!res.ok) throw new Error((data && data.error) || ('SYDV hata döndürdü (HTTP ' + res.status + ')'));
+    if (!res.ok) throw sydvHttpError(res, data);
     return data;
 }
 
@@ -516,8 +562,10 @@ async function pollLoop(generation) {
                 state.sydv = 'error';
                 state.sydvError = e.message;
                 updateBadge();
+                // Güvenlik duvarı engelliyorsa sık denemek engeli uzatır: daha uzun bekle.
+                if (e.code === 'FIREWALL') backoff = Math.max(backoff, 15000);
                 await sleep(backoff);
-                backoff = Math.min(backoff * 2, 30000);
+                backoff = Math.min(backoff * 2, e.code === 'FIREWALL' ? 120000 : 30000);
             }
         }
     } finally {
@@ -558,13 +606,15 @@ async function login({ sydvUrl, username, password }) {
         body: JSON.stringify({ username, password })
     });
     const loginData = await loginRes.json().catch(() => ({}));
-    if (!loginRes.ok || !loginData.token) throw new Error(loginData.error || 'SYDV girişi başarısız.');
+    if (!loginRes.ok) throw sydvHttpError(loginRes, loginData);
+    if (!loginData.token) throw new Error(loginData.error || 'SYDV girişi başarısız.');
 
     const tokenRes = await fetch(base + '/api/external/agent-token', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + loginData.token }
     });
     const tokenData = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok && !tokenData.error) throw sydvHttpError(tokenRes, tokenData);
     if (!tokenRes.ok || !tokenData.token) {
         throw new Error(tokenData.error || 'Eklenti anahtarı alınamadı. SYDV sunucusu güncel mi?');
     }
